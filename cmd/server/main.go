@@ -32,6 +32,7 @@ type Config struct {
 	BatchLinger            string  `json:"batch_linger"`
 	HeartbeatFlushInterval string  `json:"heartbeat_flush_interval"`
 	DebugSecret            string  `json:"debug_secret"`
+	DevProxyURL            string  `json:"dev_proxy"`
 	HMACSecret             string  `json:"hmac_secret"`
 	SessionActiveWindow    string  `json:"session_active_window"`
 	WaitingTimeout         string  `json:"waiting_timeout"`
@@ -81,6 +82,7 @@ func loadConfig() (parsedConfig, error) {
 	batchLinger := flag.String("batch-linger", "", "optional short wait to coalesce writes (default 0ms)")
 	heartbeatFlush := flag.String("heartbeat-flush", "", "interval to flush in-memory heartbeat last_seen to SQLite (default 15s)")
 	debugSecret := flag.String("debug-secret", "", "optional secret header X-Debug-Secret for POST /debug/stats/reset")
+	devProxy := flag.String("dev-proxy", "", "DEV ONLY: proxy non-API routes to frontend dev server (e.g. http://localhost:5173)")
 	hmacSecret := flag.String("hmac-secret", "", "optional HMAC secret for student PIN verification (default: stored in DB)")
 	activeWindow := flag.String("session-active-window", "", "seconds/duration before another device can take over a quiet student session (default 90s)")
 	waitingTimeout := flag.String("waiting-timeout", "", "cancel sessions stuck in menunggu_siap (package never confirmed ready) after this long (default 30m)")
@@ -130,6 +132,9 @@ func loadConfig() (parsedConfig, error) {
 	}
 	if v := os.Getenv("CAT_DEBUG_SECRET"); v != "" {
 		cfg.DebugSecret = v
+	}
+	if v := os.Getenv("CAT_DEV_PROXY"); v != "" {
+		cfg.DevProxyURL = v
 	}
 	if v := os.Getenv("CAT_HMAC_SECRET"); v != "" {
 		cfg.HMACSecret = v
@@ -181,6 +186,9 @@ func loadConfig() (parsedConfig, error) {
 	}
 	if *debugSecret != "" {
 		cfg.DebugSecret = *debugSecret
+	}
+	if *devProxy != "" {
+		cfg.DevProxyURL = *devProxy
 	}
 	if *hmacSecret != "" {
 		cfg.HMACSecret = *hmacSecret
@@ -309,6 +317,7 @@ func main() {
 	api := httpapi.NewServer(st, authSvc, examSvc, httpapi.ServerOptions{
 		MediaDir:       cfg.MediaDir,
 		DebugSecret:    cfg.DebugSecret,
+		DevProxyURL:    cfg.DevProxyURL,
 		GladiEnabled:   cfg.GladiEnabled,
 		GladiExamID:    cfg.GladiExamID,
 		GladiGreenSec:  cfg.GladiGreenSec,

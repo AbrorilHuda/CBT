@@ -29,6 +29,7 @@ var (
 	ErrSessionNotReady = errors.New("session not ready: call /ready first")
 	ErrExamNotOpen     = errors.New("exam is outside its allowed time window")
 	ErrAnswerTooLong   = errors.New("answer exceeds maximum allowed length")
+	ErrSetupCompleted  = errors.New("initial admin already exists")
 )
 
 type Config struct {
@@ -393,6 +394,32 @@ func (s *Store) HasAnyData(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return n > 0, nil
+}
+
+func (s *Store) HasAdmin(ctx context.Context) (bool, error) {
+	var n int
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// CreateInitialAdmin atomically creates the first admin account only when no admin exists yet.
+func (s *Store) CreateInitialAdmin(ctx context.Context, nis, nama, passwordHash string) error {
+	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return OpError{Err: ErrSetupCompleted}
+		}
+		_, err := tx.Exec(
+			`INSERT INTO users (nis, nama, role, password_hash, pin_hmac) VALUES (?, ?, 'admin', ?, NULL)`,
+			nis, nama, passwordHash,
+		)
+		return err
+	})
 }
 
 func (s *Store) GetSetting(ctx context.Context, key string) (string, error) {

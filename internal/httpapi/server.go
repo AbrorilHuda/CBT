@@ -18,6 +18,7 @@ import (
 	"cat-aida/internal/exam"
 	"cat-aida/internal/metrics"
 	"cat-aida/internal/store"
+	"cat-aida/internal/web"
 )
 
 type ctxKey int
@@ -35,6 +36,8 @@ type Server struct {
 	rateLimiter    *auth.LoginRateLimiter
 	mediaDir       string
 	debugSecret    string
+	devProxyURL    string
+	webHandler     http.Handler
 	gladiMu        sync.RWMutex
 	gladiEnabled   bool
 	gladiExamID    int64
@@ -47,6 +50,7 @@ type Server struct {
 type ServerOptions struct {
 	MediaDir       string
 	DebugSecret    string
+	DevProxyURL    string
 	GladiEnabled   bool
 	GladiExamID    int64
 	GladiGreenSec  float64
@@ -77,6 +81,11 @@ func NewServer(st *store.Store, authSvc *auth.Service, examSvc *exam.Service, op
 	if yellowSec <= 0 {
 		yellowSec = 40
 	}
+	wh, err := web.NewHandler(nil, opts.DevProxyURL)
+	if err != nil {
+		logger.Error("init web handler failed, falling back to embedded dist", "err", err)
+		wh, _ = web.NewHandler(nil, "")
+	}
 	s := &Server{
 		authSvc:        authSvc,
 		examSvc:        examSvc,
@@ -85,6 +94,8 @@ func NewServer(st *store.Store, authSvc *auth.Service, examSvc *exam.Service, op
 		rateLimiter:    rl,
 		mediaDir:       opts.MediaDir,
 		debugSecret:    opts.DebugSecret,
+		devProxyURL:    opts.DevProxyURL,
+		webHandler:     wh,
 		gladiEnabled:   opts.GladiEnabled,
 		gladiExamID:    opts.GladiExamID,
 		gladiGreenSec:  greenSec,
@@ -116,6 +127,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/sessions/{id}/submit", s.instrument("submit", s.requireStudent(http.HandlerFunc(s.handleSubmitExam))))
 	s.mux.Handle("POST /api/proktor/users/{id}/release", s.instrument("proktor_release", s.requireProktor(http.HandlerFunc(s.handleProktorRelease))))
 	s.mux.Handle("POST /api/proktor/exams/{id}/token", s.instrument("proktor_exam_token", s.requireProktor(http.HandlerFunc(s.handleProktorExamToken))))
+	s.mux.Handle("GET /setup", s.instrument("setup_page", http.HandlerFunc(s.handleSetupPage)))
+	s.mux.Handle("POST /api/setup", s.instrument("setup_create", http.HandlerFunc(s.handleSetupCreateAdmin)))
 	s.registerGladiRoutes()
 
 	if s.mediaDir != "" {
@@ -124,6 +137,16 @@ func (s *Server) registerRoutes() {
 			w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
 			fs.ServeHTTP(w, r)
 		})))
+	}
+
+	if s.webHandler != nil {
+		// Return 404 JSON for unknown /api/* paths instead of falling back to SPA HTML.
+		s.mux.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeError(w, http.StatusNotFound, "endpoint not found")
+		}))
+		s.mux.Handle("/panel", s.webHandler)
+		s.mux.Handle("/panel/", s.webHandler)
+		s.mux.Handle("/", s.webHandler)
 	}
 }
 

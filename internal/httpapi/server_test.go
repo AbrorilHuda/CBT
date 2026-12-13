@@ -1077,3 +1077,55 @@ func TestMixedQuestionTypesEssayAndNoKunciLeak(t *testing.T) {
 		t.Fatalf("expected 2 essay answers marked menunggu, got %d", essayWaiting)
 	}
 }
+
+func TestSetupWizardOnlyActiveWhenNoAdminAndSPARoutes(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(store.Config{DBPath: filepath.Join(dir, "fresh.db"), SyncMode: "full"})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	secret, _ := st.EnsureHMACSecret(context.Background(), "")
+	authSvc := auth.NewService(st, auth.ServiceOptions{HMACSecret: secret})
+	examSvc := exam.NewService(st)
+	srv := NewServer(st, authSvc, examSvc, ServerOptions{})
+	h := srv.Handler()
+
+	// 1. Fresh DB (no admin) -> GET /setup returns 200 HTML
+	recPage := httptest.NewRecorder()
+	h.ServeHTTP(recPage, httptest.NewRequest(http.MethodGet, "/setup", nil))
+	if recPage.Code != http.StatusOK || !strings.Contains(recPage.Body.String(), "Wizard Setup Awal") {
+		t.Fatalf("expected 200 setup page on fresh DB, got %d", recPage.Code)
+	}
+
+	// 2. POST /api/setup creates first admin
+	recCreate := httptest.NewRecorder()
+	h.ServeHTTP(recCreate, httptest.NewRequest(http.MethodPost, "/api/setup", strings.NewReader(`{"nis":"admin","nama":"Admin Awal","password":"supersecret123"}`)))
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating initial admin, got %d %s", recCreate.Code, recCreate.Body.String())
+	}
+
+	// 3. After admin exists -> GET /setup returns 404 and POST /api/setup returns 409
+	recPageAfter := httptest.NewRecorder()
+	h.ServeHTTP(recPageAfter, httptest.NewRequest(http.MethodGet, "/setup", nil))
+	if recPageAfter.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on /setup after admin exists, got %d", recPageAfter.Code)
+	}
+	recCreateAfter := httptest.NewRecorder()
+	h.ServeHTTP(recCreateAfter, httptest.NewRequest(http.MethodPost, "/api/setup", strings.NewReader(`{"nis":"admin2","password":"supersecret123"}`)))
+	if recCreateAfter.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on second /api/setup, got %d", recCreateAfter.Code)
+	}
+
+	// 4. SPA routes work and unknown /api/* returns JSON 404 (not HTML)
+	recRoot := httptest.NewRecorder()
+	h.ServeHTTP(recRoot, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recRoot.Code != http.StatusOK || !strings.Contains(recRoot.Body.String(), "Aplikasi Murid") {
+		t.Fatalf("expected student SPA on /, got %d", recRoot.Code)
+	}
+	recAPI404 := httptest.NewRecorder()
+	h.ServeHTTP(recAPI404, httptest.NewRequest(http.MethodGet, "/api/does-not-exist", nil))
+	if recAPI404.Code != http.StatusNotFound || !strings.Contains(recAPI404.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("expected JSON 404 on unknown /api/*, got %d %q", recAPI404.Code, recAPI404.Header().Get("Content-Type"))
+	}
+}

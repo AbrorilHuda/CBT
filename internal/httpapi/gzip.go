@@ -35,8 +35,9 @@ func withGzip(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// Skip gzip for media files (already compressed formats like .webp).
-		if strings.HasPrefix(r.URL.Path, "/media/") {
+		// Skip dynamic gzip for already-compressed routes (/media/, /qr) and /assets/
+		// (where internal/web serves pre-compressed .gz files directly without CPU overhead).
+		if strings.HasPrefix(r.URL.Path, "/media/") || strings.HasPrefix(r.URL.Path, "/assets/") || r.URL.Path == "/qr" {
 			next.ServeHTTP(w, r)
 			return
 		}
