@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     nis TEXT NOT NULL UNIQUE,
     nama TEXT NOT NULL,
-    role TEXT NOT NULL CHECK(role IN ('murid', 'guru', 'admin')),
+    role TEXT NOT NULL CHECK(role IN ('murid', 'guru', 'proktor', 'admin')),
     password_hash TEXT
 );
 

@@ -21,14 +21,17 @@ import (
 )
 
 type testEnv struct {
-	st      *store.Store
-	authSvc *auth.Service
-	examSvc *exam.Service
-	srv     *Server
-	handler http.Handler
-	media   string
-	examID  int64
-	token   string
+	st          *store.Store
+	authSvc     *auth.Service
+	examSvc     *exam.Service
+	rateLimiter *auth.LoginRateLimiter
+	srv         *Server
+	handler     http.Handler
+	media       string
+	examID      int64
+	token       string
+	hmacSecret  string
+	pins        map[string]string
 }
 
 func setupTestEnv(t *testing.T) *testEnv {
@@ -58,17 +61,25 @@ func setupTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("hash password: %v", err)
 	}
+	hmacSecret, err := st.EnsureHMACSecret(context.Background(), "test-hmac-secret-key")
+	if err != nil {
+		t.Fatalf("ensure hmac secret: %v", err)
+	}
+	pins := map[string]string{
+		"NIS0001": "ABCD2345",
+		"NIS0002": "EFGH6789",
+	}
 
 	db := st.WriteDB()
-	_, err = db.Exec(`INSERT INTO users (nis, nama, role, password_hash) VALUES ('admin', 'Admin', 'admin', ?)`, adminHash)
+	_, err = db.Exec(`INSERT INTO users (nis, nama, role, password_hash, pin_hmac) VALUES ('admin', 'Admin', 'admin', ?, NULL)`, adminHash)
 	if err != nil {
 		t.Fatalf("insert admin: %v", err)
 	}
-	_, err = db.Exec(`INSERT INTO users (nis, nama, role, password_hash) VALUES ('NIS0001', 'Budi', 'murid', NULL)`)
+	_, err = db.Exec(`INSERT INTO users (nis, nama, role, password_hash, pin_hmac) VALUES ('NIS0001', 'Budi', 'murid', NULL, ?)`, auth.ComputePinHMAC(pins["NIS0001"], hmacSecret))
 	if err != nil {
 		t.Fatalf("insert student 1: %v", err)
 	}
-	_, err = db.Exec(`INSERT INTO users (nis, nama, role, password_hash) VALUES ('NIS0002', 'Siti', 'murid', NULL)`)
+	_, err = db.Exec(`INSERT INTO users (nis, nama, role, password_hash, pin_hmac) VALUES ('NIS0002', 'Siti', 'murid', NULL, ?)`, auth.ComputePinHMAC(pins["NIS0002"], hmacSecret))
 	if err != nil {
 		t.Fatalf("insert student 2: %v", err)
 	}
@@ -76,7 +87,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 	now := time.Now().Unix()
 	token := "TOK123"
 	res, err := db.Exec(
-		`INSERT INTO exams (judul, durasi_menit, mulai, selesai, token, settings_json) VALUES ('Ujian Test', 60, ?, ?, ?, '{}')`,
+		`INSERT INTO exams (judul, durasi_menit, mulai, selesai, token, token_active, settings_json) VALUES ('Ujian Test', 60, ?, ?, ?, 1, '{}')`,
 		now-3600, now+3600, token,
 	)
 	if err != nil {
@@ -103,33 +114,53 @@ func setupTestEnv(t *testing.T) *testEnv {
 		}
 	}
 
-	authSvc := auth.NewService(st)
+	authSvc := auth.NewService(st, auth.ServiceOptions{
+		HMACSecret:      hmacSecret,
+		ActiveWindowSec: 90,
+	})
+	rl := auth.NewLoginRateLimiter(5, 60*time.Second)
 	examSvc := exam.NewService(st)
 	srv := NewServer(st, authSvc, examSvc, ServerOptions{
 		MediaDir:    mediaDir,
 		DebugSecret: "test-debug-secret",
 		Metrics:     reg,
+		RateLimiter: rl,
 	})
 
 	return &testEnv{
-		st:      st,
-		authSvc: authSvc,
-		examSvc: examSvc,
-		srv:     srv,
-		handler: srv.Handler(),
-		media:   mediaDir,
-		examID:  examID,
-		token:   token,
+		st:          st,
+		authSvc:     authSvc,
+		examSvc:     examSvc,
+		rateLimiter: rl,
+		srv:         srv,
+		handler:     srv.Handler(),
+		media:       mediaDir,
+		examID:      examID,
+		token:       token,
+		hmacSecret:  hmacSecret,
+		pins:        pins,
 	}
+}
+
+func (e *testEnv) loginStudentDevice(t *testing.T, nis, pin, token, deviceID string) *httptest.ResponseRecorder {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{
+		"nis":         nis,
+		"pin":         pin,
+		"token_ujian": token,
+		"device_id":   deviceID,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/login", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "10.1.1.10:50000"
+	rec := httptest.NewRecorder()
+	e.handler.ServeHTTP(rec, req)
+	return rec
 }
 
 func (e *testEnv) loginStudent(t *testing.T, nis, token string) *http.Cookie {
 	t.Helper()
-	body, _ := json.Marshal(map[string]string{"nis": nis, "token": token})
-	req := httptest.NewRequest(http.MethodPost, "/api/login", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	e.handler.ServeHTTP(rec, req)
+	rec := e.loginStudentDevice(t, nis, e.pins[nis], token, "dev-"+nis)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("login %s failed: status=%d body=%s", nis, rec.Code, rec.Body.String())
 	}
@@ -142,6 +173,25 @@ func (e *testEnv) loginStudent(t *testing.T, nis, token string) *http.Cookie {
 		}
 	}
 	t.Fatalf("missing session cookie")
+	return nil
+}
+
+func (e *testEnv) loginAdmin(t *testing.T) *http.Cookie {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"nis": "admin", "password": "secret123", "device_id": "admin-dev"})
+	req := httptest.NewRequest(http.MethodPost, "/api/login", bytes.NewReader(body))
+	req.RemoteAddr = "10.1.1.1:50001"
+	rec := httptest.NewRecorder()
+	e.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin login failed: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == auth.CookieName {
+			return c
+		}
+	}
+	t.Fatalf("missing admin cookie")
 	return nil
 }
 
@@ -566,5 +616,119 @@ func TestDebugStatsEndpoint(t *testing.T) {
 	_ = json.Unmarshal(recAfter.Body.Bytes(), &afterBody)
 	if afterBody.Writer.TotalOps != 0 || afterBody.Endpoints["login"].Count != 0 {
 		t.Fatalf("expected reset stats to be zero, got writer=%+v login=%+v", afterBody.Writer, afterBody.Endpoints["login"])
+	}
+}
+
+func TestStudentPINRequiredAndDeviceTakeoverPolicy(t *testing.T) {
+	env := setupTestEnv(t)
+	base := time.Now()
+	cur := base
+	env.authSvc.SetNowFunc(func() time.Time { return cur })
+
+	// 1. Student B cannot login as Student A without Student A's PIN (or with wrong PIN)
+	recNoPin := env.loginStudentDevice(t, "NIS0001", "", env.token, "dev-attacker")
+	if recNoPin.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without PIN, got %d", recNoPin.Code)
+	}
+	recWrongPin := env.loginStudentDevice(t, "NIS0001", env.pins["NIS0002"], env.token, "dev-attacker")
+	if recWrongPin.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with another student's PIN, got %d", recWrongPin.Code)
+	}
+
+	// 2. Legitimate login on dev-1 succeeds
+	rec1 := env.loginStudentDevice(t, "NIS0001", env.pins["NIS0001"], env.token, "dev-1")
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 on dev-1, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	var cookieDev1 *http.Cookie
+	for _, c := range rec1.Result().Cookies() {
+		if c.Name == auth.CookieName {
+			cookieDev1 = c
+		}
+	}
+
+	// 3. Another device (dev-2) trying to take over while dev-1 is active (<90s) -> 409 needs_release
+	recTakeover := env.loginStudentDevice(t, "NIS0001", env.pins["NIS0001"], env.token, "dev-2")
+	if recTakeover.Code != http.StatusConflict {
+		t.Fatalf("expected 409 needs_release from different device while active, got %d: %s", recTakeover.Code, recTakeover.Body.String())
+	}
+	if !strings.Contains(recTakeover.Body.String(), `"needs_release"`) {
+		t.Fatalf("expected code=needs_release in body, got %s", recTakeover.Body.String())
+	}
+
+	// dev-1's session MUST still work!
+	reqStart := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqStart.AddCookie(cookieDev1)
+	recStart := httptest.NewRecorder()
+	env.handler.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("expected dev-1 session to remain valid after rejected takeover, got %d", recStart.Code)
+	}
+
+	// 4. Proktor releases NIS0001 (user_id=2) -> dev-2 can now login immediately
+	adminCookie := env.loginAdmin(t)
+	reqRel := httptest.NewRequest(http.MethodPost, "/api/proktor/users/2/release", nil)
+	reqRel.AddCookie(adminCookie)
+	recRel := httptest.NewRecorder()
+	env.handler.ServeHTTP(recRel, reqRel)
+	if recRel.Code != http.StatusOK {
+		t.Fatalf("expected 200 from proktor release, got %d: %s", recRel.Code, recRel.Body.String())
+	}
+
+	recDev2 := env.loginStudentDevice(t, "NIS0001", env.pins["NIS0001"], env.token, "dev-2")
+	if recDev2.Code != http.StatusOK {
+		t.Fatalf("expected 200 for dev-2 after proktor release, got %d: %s", recDev2.Code, recDev2.Body.String())
+	}
+
+	// 5. After >90s of silence, dev-3 can take over automatically without proktor release
+	cur = base.Add(95 * time.Second)
+	recDev3 := env.loginStudentDevice(t, "NIS0001", env.pins["NIS0001"], env.token, "dev-3")
+	if recDev3.Code != http.StatusOK {
+		t.Fatalf("expected 200 for dev-3 after >90s silence, got %d: %s", recDev3.Code, recDev3.Body.String())
+	}
+}
+
+func TestProktorExamTokenToggleAndLoginRateLimit(t *testing.T) {
+	env := setupTestEnv(t)
+	adminCookie := env.loginAdmin(t)
+
+	// Proktor closes exam token gate
+	reqClose := httptest.NewRequest(http.MethodPost, "/api/proktor/exams/1/token", strings.NewReader(`{"active":false}`))
+	reqClose.AddCookie(adminCookie)
+	recClose := httptest.NewRecorder()
+	env.handler.ServeHTTP(recClose, reqClose)
+	if recClose.Code != http.StatusOK {
+		t.Fatalf("expected 200 closing exam token, got %d: %s", recClose.Code, recClose.Body.String())
+	}
+
+	// Student login must fail while gate is closed
+	recClosed := env.loginStudentDevice(t, "NIS0001", env.pins["NIS0001"], env.token, "dev-1")
+	if recClosed.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when exam token gate is closed, got %d", recClosed.Code)
+	}
+
+	// Proktor re-opens gate
+	reqOpen := httptest.NewRequest(http.MethodPost, "/api/proktor/exams/1/token", strings.NewReader(`{"active":true}`))
+	reqOpen.AddCookie(adminCookie)
+	recOpen := httptest.NewRecorder()
+	env.handler.ServeHTTP(recOpen, reqOpen)
+	if recOpen.Code != http.StatusOK {
+		t.Fatalf("expected 200 opening exam token, got %d", recOpen.Code)
+	}
+
+	// Rate limit: 5 failed attempts on NIS0002 (from a fresh IP) -> 6th attempt returns 429 Too Many Requests
+	env2 := setupTestEnv(t)
+	for i := 0; i < 5; i++ {
+		rec := env2.loginStudentDevice(t, "NIS0002", "WRONGPIN", env2.token, "dev-x")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, rec.Code)
+		}
+	}
+	recBlocked := env2.loginStudentDevice(t, "NIS0002", env2.pins["NIS0002"], env2.token, "dev-x")
+	if recBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after 5 failed attempts, got %d: %s", recBlocked.Code, recBlocked.Body.String())
+	}
+	if recBlocked.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on 429 response")
 	}
 }

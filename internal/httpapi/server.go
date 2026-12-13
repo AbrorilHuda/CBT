@@ -31,6 +31,7 @@ type Server struct {
 	examSvc     *exam.Service
 	store       *store.Store
 	metrics     *metrics.Registry
+	rateLimiter *auth.LoginRateLimiter
 	mediaDir    string
 	debugSecret string
 	logger      *slog.Logger
@@ -41,6 +42,7 @@ type ServerOptions struct {
 	MediaDir    string
 	DebugSecret string
 	Metrics     *metrics.Registry
+	RateLimiter *auth.LoginRateLimiter
 	Logger      *slog.Logger
 }
 
@@ -53,11 +55,16 @@ func NewServer(st *store.Store, authSvc *auth.Service, examSvc *exam.Service, op
 	if reg == nil {
 		reg = metrics.NewRegistry()
 	}
+	rl := opts.RateLimiter
+	if rl == nil {
+		rl = auth.NewLoginRateLimiter(5, 60*time.Second)
+	}
 	s := &Server{
 		authSvc:     authSvc,
 		examSvc:     examSvc,
 		store:       st,
 		metrics:     reg,
+		rateLimiter: rl,
 		mediaDir:    opts.MediaDir,
 		debugSecret: opts.DebugSecret,
 		logger:      logger,
@@ -84,6 +91,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("PUT /api/sessions/{id}/answers", s.instrument("save_answer", s.requireStudent(http.HandlerFunc(s.handleSaveAnswers))))
 	s.mux.Handle("POST /api/sessions/{id}/heartbeat", s.instrument("heartbeat", s.requireStudent(http.HandlerFunc(s.handleHeartbeat))))
 	s.mux.Handle("POST /api/sessions/{id}/submit", s.instrument("submit", s.requireStudent(http.HandlerFunc(s.handleSubmitExam))))
+	s.mux.Handle("POST /api/proktor/users/{id}/release", s.instrument("proktor_release", s.requireProktor(http.HandlerFunc(s.handleProktorRelease))))
+	s.mux.Handle("POST /api/proktor/exams/{id}/token", s.instrument("proktor_exam_token", s.requireProktor(http.HandlerFunc(s.handleProktorExamToken))))
 
 	if s.mediaDir != "" {
 		fs := http.StripPrefix("/media/", http.FileServer(http.Dir(s.mediaDir)))
@@ -168,9 +177,12 @@ func (s *Server) allowDebugReset(r *http.Request) bool {
 }
 
 type loginRequest struct {
-	NIS      string `json:"nis"`
-	Token    string `json:"token"`
-	Password string `json:"password"`
+	NIS        string `json:"nis"`
+	PIN        string `json:"pin"`
+	TokenUjian string `json:"token_ujian"`
+	Token      string `json:"token"`
+	DeviceID   string `json:"device_id"`
+	Password   string `json:"password"`
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -180,25 +192,52 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	device := r.UserAgent()
+	clientIP := remoteIP(r.RemoteAddr)
+	nisKey := strings.TrimSpace(req.NIS)
+	if blocked, retryAfter := s.rateLimiter.Check(nisKey, clientIP); blocked {
+		secs := int(retryAfter.Seconds()) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":               "terlalu banyak percobaan login gagal, coba lagi nanti",
+			"code":                "rate_limited",
+			"retry_after_seconds": secs,
+		})
+		return
+	}
+
+	userAgent := r.UserAgent()
 	var (
 		res *auth.LoginResult
 		err error
 	)
 	if req.Password != "" {
-		res, err = s.authSvc.LoginAdmin(r.Context(), req.NIS, req.Password, device)
+		res, err = s.authSvc.LoginAdmin(r.Context(), req.NIS, req.Password, req.DeviceID, userAgent)
 	} else {
-		res, err = s.authSvc.LoginStudent(r.Context(), req.NIS, req.Token, device)
+		tok := req.TokenUjian
+		if tok == "" {
+			tok = req.Token
+		}
+		res, err = s.authSvc.LoginStudent(r.Context(), req.NIS, req.PIN, tok, req.DeviceID, userAgent)
 	}
 	if err != nil {
 		if errors.Is(err, auth.ErrInvalidCredentials) {
-			writeError(w, http.StatusUnauthorized, "nis atau token/password salah")
+			s.rateLimiter.RecordFailure(nisKey, clientIP)
+			writeError(w, http.StatusUnauthorized, "nis, pin, atau token ujian salah")
+			return
+		}
+		if errors.Is(err, auth.ErrNeedsRelease) {
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error": "sesi masih aktif di perangkat lain, hubungi proktor untuk release",
+				"code":  "needs_release",
+			})
 			return
 		}
 		s.logger.Error("login failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+
+	s.rateLimiter.RecordSuccess(nisKey)
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     auth.CookieName,
@@ -220,6 +259,56 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		payload["exam_id"] = res.ExamID
 	}
 	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleProktorRelease(w http.ResponseWriter, r *http.Request) {
+	userID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || userID <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	removed, err := s.authSvc.ReleaseStudentSession(r.Context(), userID)
+	if err != nil {
+		s.logger.Error("proktor release failed", "user_id", userID, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"released":         true,
+		"user_id":          userID,
+		"sessions_removed": removed,
+	})
+}
+
+type examTokenRequest struct {
+	Active bool   `json:"active"`
+	Token  string `json:"token"`
+}
+
+func (s *Server) handleProktorExamToken(w http.ResponseWriter, r *http.Request) {
+	examID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || examID <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid exam id")
+		return
+	}
+	var req examTokenRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	if err := s.authSvc.SetExamTokenActive(r.Context(), examID, req.Active, req.Token); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "exam not found")
+			return
+		}
+		s.logger.Error("set exam token failed", "exam_id", examID, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"exam_id":      examID,
+		"token_active": req.Active,
+	})
 }
 
 func (s *Server) handleStartExam(w http.ResponseWriter, r *http.Request) {
@@ -364,6 +453,25 @@ func (s *Server) requireStudent(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	}))
+}
+
+func (s *Server) requireProktor(next http.Handler) http.Handler {
+	return s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user := userFromContext(r.Context())
+		if user == nil || !auth.IsProktorOrAdmin(user.Role) {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
+}
+
+func remoteIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	return strings.Trim(host, "[]")
 }
 
 func userFromContext(ctx context.Context) *store.User {

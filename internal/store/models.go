@@ -8,6 +8,7 @@ type User struct {
 	Nama         string         `json:"nama"`
 	Role         string         `json:"role"`
 	PasswordHash sql.NullString `json:"-"`
+	PinHMAC      sql.NullString `json:"-"`
 }
 
 type Exam struct {
@@ -17,6 +18,7 @@ type Exam struct {
 	Mulai        int64  `json:"mulai"`
 	Selesai      int64  `json:"selesai"`
 	Token        string `json:"-"`
+	TokenActive  bool   `json:"token_active"`
 	SettingsJSON string `json:"settings_json"`
 }
 
@@ -53,7 +55,21 @@ type Answer struct {
 type AuthSession struct {
 	TokenHash string
 	UserID    int64
+	DeviceID  string
 	Perangkat string
 	CreatedAt int64
 	LastSeen  int64
+}
+
+type GladiReport struct {
+	ID            int64   `json:"id"`
+	DeviceID      string  `json:"device_id"`
+	UserAgent     string  `json:"user_agent"`
+	DownloadMs    float64 `json:"download_ms"`
+	DownloadBytes int64   `json:"download_bytes"`
+	SaveP50Ms     float64 `json:"save_p50_ms"`
+	SaveP95Ms     float64 `json:"save_p95_ms"`
+	Retries       int     `json:"retries"`
+	Failures      int     `json:"failures"`
+	CreatedAt     int64   `json:"created_at"`
 }

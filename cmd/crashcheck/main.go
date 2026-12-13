@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -42,6 +43,7 @@ func main() {
 	mediaDir := flag.String("media", "media", "media directory path")
 	syncMode := flag.String("sync", "full", "SQLite synchronous mode: full|normal (auto mode)")
 	tokenFlag := flag.String("token", "", "exam token (if empty, read automatically from DB)")
+	csvPath := flag.String("csv", "kartu_ujian.csv", "path to kartu_ujian.csv containing student NIS and PIN")
 	clients := flag.Int("clients", 200, "number of virtual clients")
 	killAfter := flag.Duration("kill-after", 4*time.Second, "duration of active load before force-killing server (auto mode)")
 	logPath := flag.String("log", "crashcheck-ack.jsonl", "local file to record acknowledged answers")
@@ -58,30 +60,38 @@ func main() {
 			os.Exit(1)
 		}
 	case "load":
+		pins, err := readPinsFromCSV(*csvPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gagal membaca kartu ujian %s: %v\n", *csvPath, err)
+			os.Exit(1)
+		}
 		token := *tokenFlag
 		if token == "" {
-			var err error
 			token, err = readTokenFromDB(*dbPath)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "gagal membaca token dari db: %v\n", err)
 				os.Exit(1)
 			}
 		}
-		if err := runLoad(context.Background(), *baseURL, token, *clients, *logPath, nil); err != nil {
+		if err := runLoad(context.Background(), *baseURL, token, pins, *clients, *logPath, nil); err != nil {
 			fmt.Fprintf(os.Stderr, "load error: %v\n", err)
 			os.Exit(1)
 		}
 	case "auto":
+		pins, err := readPinsFromCSV(*csvPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gagal membaca kartu ujian %s: %v\n", *csvPath, err)
+			os.Exit(1)
+		}
 		token := *tokenFlag
 		if token == "" {
-			var err error
 			token, err = readTokenFromDB(*dbPath)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "gagal membaca token dari db: %v\n", err)
 				os.Exit(1)
 			}
 		}
-		if err := runAuto(*serverBin, *addr, *baseURL, *dbPath, *mediaDir, *syncMode, token, *clients, *killAfter, *logPath); err != nil {
+		if err := runAuto(*serverBin, *addr, *baseURL, *dbPath, *mediaDir, *syncMode, token, pins, *clients, *killAfter, *logPath); err != nil {
 			fmt.Fprintf(os.Stderr, "CRASHCHECK GAGAL: %v\n", err)
 			os.Exit(1)
 		}
@@ -91,7 +101,7 @@ func main() {
 	}
 }
 
-func runAuto(serverBin, addr, baseURL, dbPath, mediaDir, syncMode, token string, clients int, killAfter time.Duration, logPath string) error {
+func runAuto(serverBin, addr, baseURL, dbPath, mediaDir, syncMode, token string, pins map[string]string, clients int, killAfter time.Duration, logPath string) error {
 	fmt.Printf("=== CRASHCHECK AUTO (sync=%s, clients=%d, kill_after=%s) ===\n", syncMode, clients, killAfter)
 
 	// 1. Start server process
@@ -112,7 +122,7 @@ func runAuto(serverBin, addr, baseURL, dbPath, mediaDir, syncMode, token string,
 	readyCh := make(chan struct{})
 	loadDone := make(chan error, 1)
 	go func() {
-		loadDone <- runLoad(ctx, baseURL, token, clients, logPath, readyCh)
+		loadDone <- runLoad(ctx, baseURL, token, pins, clients, logPath, readyCh)
 	}()
 
 	// Wait until clients are actively sending writes (or timeout after 10s)
@@ -153,7 +163,7 @@ func runAuto(serverBin, addr, baseURL, dbPath, mediaDir, syncMode, token string,
 	return verifyErr
 }
 
-func runLoad(ctx context.Context, baseURL, token string, clients int, logPath string, readyCh chan struct{}) error {
+func runLoad(ctx context.Context, baseURL, token string, pins map[string]string, clients int, logPath string, readyCh chan struct{}) error {
 	f, err := os.Create(logPath)
 	if err != nil {
 		return fmt.Errorf("create ack log %s: %w", logPath, err)
@@ -206,8 +216,14 @@ func runLoad(ctx context.Context, baseURL, token string, clients int, logPath st
 			}
 
 			nis := fmt.Sprintf("NIS%04d", idx)
+			pin := pins[nis]
 			// Login
-			loginBody, _ := json.Marshal(map[string]string{"nis": nis, "token": token})
+			loginBody, _ := json.Marshal(map[string]string{
+				"nis":         nis,
+				"pin":         pin,
+				"token_ujian": token,
+				"device_id":   fmt.Sprintf("crashcheck-dev-%04d", idx),
+			})
 			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/login", bytes.NewReader(loginBody))
 			req.Header.Set("Content-Type", "application/json")
 			resp, err := client.Do(req)
@@ -409,4 +425,30 @@ func readTokenFromDB(dbPath string) (string, error) {
 		return "", err
 	}
 	return token, nil
+}
+
+func readPinsFromCSV(path string) (map[string]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	r := csv.NewReader(f)
+	records, err := r.ReadAll()
+	if err != nil {
+		return nil, err
+	}
+	pins := make(map[string]string, len(records))
+	for i, row := range records {
+		if i == 0 && len(row) >= 3 && strings.EqualFold(row[0], "nis") {
+			continue
+		}
+		if len(row) >= 3 {
+			pins[strings.TrimSpace(row[0])] = strings.TrimSpace(row[2])
+		}
+	}
+	if len(pins) == 0 {
+		return nil, errors.New("csv tidak berisi baris murid")
+	}
+	return pins, nil
 }

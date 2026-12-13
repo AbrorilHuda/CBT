@@ -23,25 +23,39 @@ import (
 )
 
 type Config struct {
-	Addr        string `json:"addr"`
-	DBPath      string `json:"db"`
-	MediaDir    string `json:"media"`
-	SyncMode    string `json:"sync"`
-	BatchSize   int    `json:"batch_size"`
-	BatchLinger string `json:"batch_linger"`
-	DebugSecret string `json:"debug_secret"`
-	LogLevel    string `json:"log_level"`
+	Addr                string `json:"addr"`
+	DBPath              string `json:"db"`
+	MediaDir            string `json:"media"`
+	SyncMode            string `json:"sync"`
+	BatchSize           int    `json:"batch_size"`
+	BatchLinger         string `json:"batch_linger"`
+	DebugSecret         string `json:"debug_secret"`
+	HMACSecret          string `json:"hmac_secret"`
+	SessionActiveWindow string `json:"session_active_window"`
+	LoginMaxFail        int    `json:"login_max_fail"`
+	LoginLockout        string `json:"login_lockout"`
+	LogLevel            string `json:"log_level"`
 }
 
-func loadConfig() (Config, time.Duration, error) {
+type parsedConfig struct {
+	cfg           Config
+	batchLinger   time.Duration
+	activeWindow  time.Duration
+	loginLockout  time.Duration
+}
+
+func loadConfig() (parsedConfig, error) {
 	cfg := Config{
-		Addr:        ":8080",
-		DBPath:      "cat.db",
-		MediaDir:    "media",
-		SyncMode:    "full",
-		BatchSize:   200,
-		BatchLinger: "0ms",
-		LogLevel:    "info",
+		Addr:                ":8080",
+		DBPath:              "cat.db",
+		MediaDir:            "media",
+		SyncMode:            "full",
+		BatchSize:           200,
+		BatchLinger:         "0ms",
+		SessionActiveWindow: "90s",
+		LoginMaxFail:        5,
+		LoginLockout:        "60s",
+		LogLevel:            "info",
 	}
 
 	configPath := flag.String("config", "", "path to optional JSON config file")
@@ -52,16 +66,20 @@ func loadConfig() (Config, time.Duration, error) {
 	batchSize := flag.Int("batch-size", 0, "batch writer max items per flush (default 200)")
 	batchLinger := flag.String("batch-linger", "", "optional short wait to coalesce writes (default 0ms)")
 	debugSecret := flag.String("debug-secret", "", "optional secret header X-Debug-Secret for POST /debug/stats/reset")
+	hmacSecret := flag.String("hmac-secret", "", "optional HMAC secret for student PIN verification (default: stored in DB)")
+	activeWindow := flag.String("session-active-window", "", "seconds/duration before another device can take over a quiet student session (default 90s)")
+	loginMaxFail := flag.Int("login-max-fail", -1, "max failed login attempts per NIS/IP before lockout (0 disables, default 5)")
+	loginLockout := flag.String("login-lockout", "", "login rate-limit lockout duration (default 60s)")
 	logLevel := flag.String("log-level", "", "log level: debug|info|warn|error (default info)")
 	flag.Parse()
 
 	if *configPath != "" {
 		b, err := os.ReadFile(*configPath)
 		if err != nil {
-			return cfg, 0, err
+			return parsedConfig{}, err
 		}
 		if err := json.Unmarshal(b, &cfg); err != nil {
-			return cfg, 0, err
+			return parsedConfig{}, err
 		}
 	}
 
@@ -89,6 +107,20 @@ func loadConfig() (Config, time.Duration, error) {
 	if v := os.Getenv("CAT_DEBUG_SECRET"); v != "" {
 		cfg.DebugSecret = v
 	}
+	if v := os.Getenv("CAT_HMAC_SECRET"); v != "" {
+		cfg.HMACSecret = v
+	}
+	if v := os.Getenv("CAT_SESSION_ACTIVE_WINDOW"); v != "" {
+		cfg.SessionActiveWindow = v
+	}
+	if v := os.Getenv("CAT_LOGIN_MAX_FAIL"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.LoginMaxFail = n
+		}
+	}
+	if v := os.Getenv("CAT_LOGIN_LOCKOUT"); v != "" {
+		cfg.LoginLockout = v
+	}
 	if v := os.Getenv("CAT_LOG_LEVEL"); v != "" {
 		cfg.LogLevel = v
 	}
@@ -115,15 +147,40 @@ func loadConfig() (Config, time.Duration, error) {
 	if *debugSecret != "" {
 		cfg.DebugSecret = *debugSecret
 	}
+	if *hmacSecret != "" {
+		cfg.HMACSecret = *hmacSecret
+	}
+	if *activeWindow != "" {
+		cfg.SessionActiveWindow = *activeWindow
+	}
+	if *loginMaxFail >= 0 {
+		cfg.LoginMaxFail = *loginMaxFail
+	}
+	if *loginLockout != "" {
+		cfg.LoginLockout = *loginLockout
+	}
 	if *logLevel != "" {
 		cfg.LogLevel = *logLevel
 	}
 
-	dur, err := time.ParseDuration(cfg.BatchLinger)
+	lingerDur, err := time.ParseDuration(cfg.BatchLinger)
 	if err != nil {
-		return cfg, 0, err
+		return parsedConfig{}, err
 	}
-	return cfg, dur, nil
+	winDur, err := time.ParseDuration(cfg.SessionActiveWindow)
+	if err != nil {
+		return parsedConfig{}, err
+	}
+	lockDur, err := time.ParseDuration(cfg.LoginLockout)
+	if err != nil {
+		return parsedConfig{}, err
+	}
+	return parsedConfig{
+		cfg:          cfg,
+		batchLinger:  lingerDur,
+		activeWindow: winDur,
+		loginLockout: lockDur,
+	}, nil
 }
 
 func parseLogLevel(s string) slog.Level {
@@ -140,11 +197,13 @@ func parseLogLevel(s string) slog.Level {
 }
 
 func main() {
-	cfg, batchLinger, err := loadConfig()
+	pc, err := loadConfig()
 	if err != nil {
 		slog.Error("failed to load config", "err", err)
 		os.Exit(1)
 	}
+	cfg := pc.cfg
+	batchLinger := pc.batchLinger
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: parseLogLevel(cfg.LogLevel),
@@ -169,12 +228,23 @@ func main() {
 		}
 	}()
 
-	authSvc := auth.NewService(st)
+	hmacSecret, err := st.EnsureHMACSecret(context.Background(), cfg.HMACSecret)
+	if err != nil {
+		logger.Error("failed to initialize hmac secret", "err", err)
+		os.Exit(1)
+	}
+
+	authSvc := auth.NewService(st, auth.ServiceOptions{
+		HMACSecret:      hmacSecret,
+		ActiveWindowSec: int64(pc.activeWindow.Seconds()),
+	})
+	rateLimiter := auth.NewLoginRateLimiter(cfg.LoginMaxFail, pc.loginLockout)
 	examSvc := exam.NewService(st)
 	api := httpapi.NewServer(st, authSvc, examSvc, httpapi.ServerOptions{
 		MediaDir:    cfg.MediaDir,
 		DebugSecret: cfg.DebugSecret,
 		Metrics:     reg,
+		RateLimiter: rateLimiter,
 		Logger:      logger,
 	})
 

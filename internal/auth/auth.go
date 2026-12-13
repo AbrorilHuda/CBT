@@ -2,12 +2,14 @@ package auth
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"time"
 
@@ -15,24 +17,47 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const CookieName = "cat_session"
+const (
+	CookieName = "cat_session"
+	// Unambiguous alphabet without 0, O, 1, I, l for printable student PINs and generated passwords.
+	UnambiguousAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+)
 
 var (
 	ErrInvalidCredentials = errors.New("invalid credentials")
 	ErrUnauthorized       = errors.New("unauthorized")
 	ErrForbidden          = errors.New("forbidden")
+	ErrNeedsRelease       = errors.New("needs_release")
+	ErrRateLimited        = errors.New("rate_limited")
 )
 
-type Service struct {
-	store *store.Store
-	now   func() time.Time
+type ServiceOptions struct {
+	HMACSecret      string
+	ActiveWindowSec int64 // Default 90 seconds
 }
 
-func NewService(st *store.Store) *Service {
-	return &Service{
-		store: st,
-		now:   time.Now,
+type Service struct {
+	store           *store.Store
+	hmacSecret      string
+	activeWindowSec int64
+	now             func() time.Time
+}
+
+func NewService(st *store.Store, opts ServiceOptions) *Service {
+	win := opts.ActiveWindowSec
+	if win <= 0 {
+		win = 90
 	}
+	return &Service{
+		store:           st,
+		hmacSecret:      opts.HMACSecret,
+		activeWindowSec: win,
+		now:             time.Now,
+	}
+}
+
+func (s *Service) SetNowFunc(fn func() time.Time) {
+	s.now = fn
 }
 
 func GenerateToken() (raw string, hash string, err error) {
@@ -43,6 +68,29 @@ func GenerateToken() (raw string, hash string, err error) {
 	raw = hex.EncodeToString(buf[:])
 	hash = HashToken(raw)
 	return raw, hash, nil
+}
+
+// GenerateUnambiguousCode generates a random code of the given length using UnambiguousAlphabet.
+func GenerateUnambiguousCode(length int) (string, error) {
+	var sb strings.Builder
+	sb.Grow(length)
+	max := big.NewInt(int64(len(UnambiguousAlphabet)))
+	for i := 0; i < length; i++ {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			return "", fmt.Errorf("generate random code: %w", err)
+		}
+		sb.WriteByte(UnambiguousAlphabet[n.Int64()])
+	}
+	return sb.String(), nil
+}
+
+// ComputePinHMAC computes hex(HMAC-SHA256(normalizedPIN, serverSecret)).
+func ComputePinHMAC(pin, secret string) string {
+	norm := strings.ToUpper(strings.TrimSpace(pin))
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(norm))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func HashToken(raw string) string {
@@ -72,13 +120,20 @@ type LoginResult struct {
 	ExamID   int64 // Populated for student login
 }
 
-// LoginStudent authenticates a student using NIS and exam token (constant-time comparison, no bcrypt).
-// Enforces a single active session per user by replacing any previous auth_session.
-func (s *Service) LoginStudent(ctx context.Context, nis, examToken, device string) (*LoginResult, error) {
+// LoginStudent authenticates a student using NIS, per-student PIN (HMAC-SHA256 constant-time),
+// active exam token (constant-time), and device_id.
+// Enforces device-aware single active session: same device_id replaces immediately; different
+// device_id is rejected with ErrNeedsRelease while active within activeWindowSec.
+func (s *Service) LoginStudent(ctx context.Context, nis, pin, examToken, deviceID, userAgent string) (*LoginResult, error) {
 	nis = strings.TrimSpace(nis)
-	examToken = strings.TrimSpace(examToken)
-	if nis == "" || examToken == "" {
+	pin = strings.ToUpper(strings.TrimSpace(pin))
+	examToken = strings.ToUpper(strings.TrimSpace(examToken))
+	deviceID = strings.TrimSpace(deviceID)
+	if nis == "" || pin == "" || examToken == "" {
 		return nil, ErrInvalidCredentials
+	}
+	if deviceID == "" {
+		deviceID = "unknown"
 	}
 
 	user, err := s.store.GetUserByNIS(ctx, nis)
@@ -88,7 +143,12 @@ func (s *Service) LoginStudent(ctx context.Context, nis, examToken, device strin
 		}
 		return nil, err
 	}
-	if user.Role != "murid" {
+	if user.Role != "murid" || !user.PinHMAC.Valid || user.PinHMAC.String == "" {
+		return nil, ErrInvalidCredentials
+	}
+
+	expectedHMAC := ComputePinHMAC(pin, s.hmacSecret)
+	if !ConstantTimeEqual(user.PinHMAC.String, expectedHMAC) {
 		return nil, ErrInvalidCredentials
 	}
 
@@ -102,8 +162,8 @@ func (s *Service) LoginStudent(ctx context.Context, nis, examToken, device strin
 	for i := range exams {
 		e := &exams[i]
 		// Always compare in constant time without short-circuiting the loop.
-		ok := ConstantTimeEqual(e.Token, examToken)
-		if ok && nowUnix >= e.Mulai && nowUnix <= e.Selesai {
+		ok := ConstantTimeEqual(strings.ToUpper(e.Token), examToken)
+		if ok && e.TokenActive && nowUnix >= e.Mulai && nowUnix <= e.Selesai {
 			matchedExam = e
 		}
 	}
@@ -119,11 +179,15 @@ func (s *Service) LoginStudent(ctx context.Context, nis, examToken, device strin
 	sess := store.AuthSession{
 		TokenHash: tokenHash,
 		UserID:    user.ID,
-		Perangkat: truncateDevice(device),
+		DeviceID:  truncateStr(deviceID, 128),
+		Perangkat: truncateStr(userAgent, 200),
 		CreatedAt: nowUnix,
 		LastSeen:  nowUnix,
 	}
-	if err := s.store.ReplaceAuthSession(ctx, sess); err != nil {
+	if err := s.store.ReplaceAuthSessionWithPolicy(ctx, sess, s.activeWindowSec); err != nil {
+		if errors.Is(err, store.ErrNeedsRelease) {
+			return nil, ErrNeedsRelease
+		}
 		return nil, err
 	}
 
@@ -134,8 +198,8 @@ func (s *Service) LoginStudent(ctx context.Context, nis, examToken, device strin
 	}, nil
 }
 
-// LoginAdmin authenticates an admin or teacher using NIS and bcrypt password.
-func (s *Service) LoginAdmin(ctx context.Context, nis, password, device string) (*LoginResult, error) {
+// LoginAdmin authenticates an admin, proktor, or guru using NIS and bcrypt password.
+func (s *Service) LoginAdmin(ctx context.Context, nis, password, deviceID, userAgent string) (*LoginResult, error) {
 	nis = strings.TrimSpace(nis)
 	if nis == "" || password == "" {
 		return nil, ErrInvalidCredentials
@@ -148,7 +212,7 @@ func (s *Service) LoginAdmin(ctx context.Context, nis, password, device string) 
 		}
 		return nil, err
 	}
-	if user.Role != "admin" && user.Role != "guru" {
+	if !IsProktorOrAdmin(user.Role) {
 		return nil, ErrInvalidCredentials
 	}
 	if !user.PasswordHash.Valid || !CheckPassword(user.PasswordHash.String, password) {
@@ -164,7 +228,8 @@ func (s *Service) LoginAdmin(ctx context.Context, nis, password, device string) 
 	sess := store.AuthSession{
 		TokenHash: tokenHash,
 		UserID:    user.ID,
-		Perangkat: truncateDevice(device),
+		DeviceID:  truncateStr(deviceID, 128),
+		Perangkat: truncateStr(userAgent, 200),
 		CreatedAt: nowUnix,
 		LastSeen:  nowUnix,
 	}
@@ -201,9 +266,21 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (*store.Use
 	return user, tokenHash, nil
 }
 
-func truncateDevice(s string) string {
-	if len(s) > 200 {
-		return s[:200]
+func (s *Service) ReleaseStudentSession(ctx context.Context, userID int64) (int64, error) {
+	return s.store.ReleaseUserAuthSession(ctx, userID)
+}
+
+func (s *Service) SetExamTokenActive(ctx context.Context, examID int64, active bool, newToken string) error {
+	return s.store.SetExamTokenActive(ctx, examID, active, newToken)
+}
+
+func IsProktorOrAdmin(role string) bool {
+	return role == "admin" || role == "guru" || role == "proktor"
+}
+
+func truncateStr(s string, max int) string {
+	if len(s) > max {
+		return s[:max]
 	}
 	return s
 }

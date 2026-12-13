@@ -1,12 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/csv"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,18 +25,22 @@ type optionItem struct {
 func main() {
 	dbPath := flag.String("db", "cat.db", "SQLite database path")
 	mediaDir := flag.String("media", "media", "output directory for dummy .webp media files")
+	csvPath := flag.String("csv", "kartu_ujian.csv", "output CSV file for student login cards (nis,nama,pin)")
 	numStudents := flag.Int("students", 1000, "number of students to seed")
 	numQuestions := flag.Int("questions", 40, "number of multiple-choice questions")
 	durasi := flag.Int("duration", 90, "exam duration in minutes")
 	tokenFlag := flag.String("token", "", "optional exam token (default: random 6-char)")
-	reset := flag.Bool("reset", true, "clear existing data before seeding")
+	hmacSecretFlag := flag.String("hmac-secret", "", "optional HMAC secret (default: auto-generated and stored in DB)")
+	adminPassFlag := flag.String("admin-password", "", "admin password (if empty and not -dev, a random 12-char password is generated and printed once)")
+	devMode := flag.Bool("dev", false, "DEV ONLY: create default admin/admin123 and guru1/guru123 accounts")
+	reset := flag.Bool("reset", false, "explicitly wipe existing data before seeding (default false for safety)")
 	flag.Parse()
 
 	start := time.Now()
 
 	st, err := store.Open(store.Config{
 		DBPath:   *dbPath,
-		SyncMode: "normal",
+		SyncMode: "full",
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "open db: %v\n", err)
@@ -43,29 +48,65 @@ func main() {
 	}
 	defer st.Close()
 
+	ctx := context.Background()
+	hasData, err := st.HasAnyData(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "check existing data: %v\n", err)
+		os.Exit(1)
+	}
+	if hasData && !*reset {
+		fmt.Fprintf(os.Stderr, "ABORT: database %q sudah berisi data. Jalankan dengan flag -reset secara eksplisit jika benar-benar ingin menghapus dan mengisi ulang.\n", *dbPath)
+		os.Exit(1)
+	}
+
 	if err := os.MkdirAll(*mediaDir, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "create media dir: %v\n", err)
 		os.Exit(1)
 	}
 
+	hmacSecret, err := st.EnsureHMACSecret(ctx, *hmacSecretFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ensure hmac secret: %v\n", err)
+		os.Exit(1)
+	}
+
 	examToken := strings.ToUpper(strings.TrimSpace(*tokenFlag))
 	if examToken == "" {
-		examToken, err = randomToken(6)
+		examToken, err = auth.GenerateUnambiguousCode(6)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "generate token: %v\n", err)
 			os.Exit(1)
 		}
 	}
 
-	adminHash, err := auth.HashPassword("admin123")
+	adminPassword := *adminPassFlag
+	adminPassGenerated := false
+	if adminPassword == "" {
+		if *devMode {
+			adminPassword = "admin123"
+		} else {
+			adminPassword, err = auth.GenerateUnambiguousCode(12)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "generate admin password: %v\n", err)
+				os.Exit(1)
+			}
+			adminPassGenerated = true
+		}
+	}
+
+	adminHash, err := auth.HashPassword(adminPassword)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hash admin password: %v\n", err)
 		os.Exit(1)
 	}
-	guruHash, err := auth.HashPassword("guru123")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "hash guru password: %v\n", err)
-		os.Exit(1)
+
+	var guruHash string
+	if *devMode {
+		guruHash, err = auth.HashPassword("guru123")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hash guru password: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	db := st.WriteDB()
@@ -76,7 +117,7 @@ func main() {
 	}
 
 	if *reset {
-		tables := []string{"answers", "exam_sessions", "auth_sessions", "questions", "exams", "users"}
+		tables := []string{"answers", "exam_sessions", "auth_sessions", "gladi_reports", "questions", "exams", "users"}
 		for _, t := range tables {
 			if _, err := tx.Exec("DELETE FROM " + t); err != nil {
 				_ = tx.Rollback()
@@ -87,27 +128,47 @@ func main() {
 		_, _ = tx.Exec("DELETE FROM sqlite_sequence")
 	}
 
-	// Seed admin and guru
+	// Seed admin account
 	if _, err := tx.Exec(
-		`INSERT INTO users (nis, nama, role, password_hash) VALUES (?, ?, 'admin', ?)`,
+		`INSERT INTO users (nis, nama, role, password_hash, pin_hmac) VALUES (?, ?, 'admin', ?, NULL)`,
 		"admin", "Administrator", adminHash,
 	); err != nil {
 		_ = tx.Rollback()
 		fmt.Fprintf(os.Stderr, "insert admin: %v\n", err)
 		os.Exit(1)
 	}
-	if _, err := tx.Exec(
-		`INSERT INTO users (nis, nama, role, password_hash) VALUES (?, ?, 'guru', ?)`,
-		"guru1", "Guru Pengawas", guruHash,
-	); err != nil {
-		_ = tx.Rollback()
-		fmt.Fprintf(os.Stderr, "insert guru: %v\n", err)
-		os.Exit(1)
+	if *devMode {
+		if _, err := tx.Exec(
+			`INSERT INTO users (nis, nama, role, password_hash, pin_hmac) VALUES (?, ?, 'guru', ?, NULL)`,
+			"guru1", "Guru Pengawas (DEV)", guruHash,
+		); err != nil {
+			_ = tx.Rollback()
+			fmt.Fprintf(os.Stderr, "insert guru: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
-	// Seed N students in a single prepared statement
-	userStmt, err := tx.Prepare(`INSERT INTO users (nis, nama, role, password_hash) VALUES (?, ?, 'murid', NULL)`)
+	// Prepare kartu_ujian.csv
+	if dir := filepath.Dir(*csvPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			_ = tx.Rollback()
+			fmt.Fprintf(os.Stderr, "create csv dir: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	csvFile, err := os.Create(*csvPath)
 	if err != nil {
+		_ = tx.Rollback()
+		fmt.Fprintf(os.Stderr, "create csv %s: %v\n", *csvPath, err)
+		os.Exit(1)
+	}
+	csvWriter := csv.NewWriter(csvFile)
+	_ = csvWriter.Write([]string{"nis", "nama", "pin"})
+
+	// Seed N students with random 8-char unambiguous PINs (stored only as HMAC-SHA256)
+	userStmt, err := tx.Prepare(`INSERT INTO users (nis, nama, role, password_hash, pin_hmac) VALUES (?, ?, 'murid', NULL, ?)`)
+	if err != nil {
+		_ = csvFile.Close()
 		_ = tx.Rollback()
 		fmt.Fprintf(os.Stderr, "prepare user insert: %v\n", err)
 		os.Exit(1)
@@ -115,19 +176,44 @@ func main() {
 	for i := 1; i <= *numStudents; i++ {
 		nis := fmt.Sprintf("NIS%04d", i)
 		nama := fmt.Sprintf("Siswa Uji %04d", i)
-		if _, err := userStmt.Exec(nis, nama); err != nil {
+		pin, err := auth.GenerateUnambiguousCode(8)
+		if err != nil {
 			_ = userStmt.Close()
+			_ = csvFile.Close()
+			_ = tx.Rollback()
+			fmt.Fprintf(os.Stderr, "generate pin for %s: %v\n", nis, err)
+			os.Exit(1)
+		}
+		pinHMAC := auth.ComputePinHMAC(pin, hmacSecret)
+		if _, err := userStmt.Exec(nis, nama, pinHMAC); err != nil {
+			_ = userStmt.Close()
+			_ = csvFile.Close()
 			_ = tx.Rollback()
 			fmt.Fprintf(os.Stderr, "insert student %s: %v\n", nis, err)
 			os.Exit(1)
 		}
+		if err := csvWriter.Write([]string{nis, nama, pin}); err != nil {
+			_ = userStmt.Close()
+			_ = csvFile.Close()
+			_ = tx.Rollback()
+			fmt.Fprintf(os.Stderr, "write csv %s: %v\n", nis, err)
+			os.Exit(1)
+		}
 	}
 	_ = userStmt.Close()
+	csvWriter.Flush()
+	if err := csvWriter.Error(); err != nil {
+		_ = csvFile.Close()
+		_ = tx.Rollback()
+		fmt.Fprintf(os.Stderr, "flush csv: %v\n", err)
+		os.Exit(1)
+	}
+	_ = csvFile.Close()
 
 	// Seed 1 exam active for 24 hours
 	now := time.Now().Unix()
 	res, err := tx.Exec(
-		`INSERT INTO exams (judul, durasi_menit, mulai, selesai, token, settings_json) VALUES (?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO exams (judul, durasi_menit, mulai, selesai, token, token_active, settings_json) VALUES (?, ?, ?, ?, ?, 1, ?)`,
 		"Ujian Simulasi CAT Sekolah",
 		*durasi,
 		now-3600,
@@ -217,30 +303,20 @@ func main() {
 	fmt.Printf("Seed selesai dalam %s\n", time.Since(start).Round(time.Millisecond))
 	fmt.Printf("Database     : %s\n", *dbPath)
 	fmt.Printf("Media folder : %s (%d file .webp, 100-200 KB)\n", *mediaDir, mediaCount)
-	fmt.Printf("Murid        : %d (NIS0001 .. NIS%04d)\n", *numStudents, *numStudents)
-	fmt.Printf("Admin/Guru   : admin/admin123, guru1/guru123\n")
+	fmt.Printf("Kartu ujian  : %s (%d murid: NIS0001 .. NIS%04d)\n", *csvPath, *numStudents, *numStudents)
 	fmt.Printf("Exam ID      : %d (%d soal, durasi %d menit)\n", examID, *numQuestions, *durasi)
 	fmt.Printf("TOKEN UJIAN  : %s\n", examToken)
-}
-
-func randomToken(length int) (string, error) {
-	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-	var sb strings.Builder
-	sb.Grow(length)
-	max := big.NewInt(int64(len(alphabet)))
-	for i := 0; i < length; i++ {
-		n, err := rand.Int(rand.Reader, max)
-		if err != nil {
-			return "", err
-		}
-		sb.WriteByte(alphabet[n.Int64()])
+	if *devMode {
+		fmt.Printf("PERINGATAN (-dev): Akun dev dibuat -> admin/admin123, guru1/guru123 (JANGAN pakai di produksi!)\n")
+	} else if adminPassGenerated {
+		fmt.Printf("ADMIN LOGIN  : nis=admin password=%s (CATAT SEKARANG, hanya dicetak sekali!)\n", adminPassword)
+	} else {
+		fmt.Printf("ADMIN LOGIN  : nis=admin (menggunakan password dari flag -admin-password)\n")
 	}
-	return sb.String(), nil
 }
 
 func writeDummyWebP(path string, sizeBytes int) error {
 	buf := make([]byte, sizeBytes)
-	// Minimal RIFF/WEBP header followed by random payload for realistic bandwidth testing.
 	copy(buf[0:4], "RIFF")
 	copy(buf[8:12], "WEBP")
 	if _, err := rand.Read(buf[12:]); err != nil {

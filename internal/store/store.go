@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -22,6 +24,7 @@ var (
 	ErrNotFound      = errors.New("not found")
 	ErrForbidden     = errors.New("forbidden")
 	ErrSessionClosed = errors.New("session already finished or deadline passed")
+	ErrNeedsRelease  = errors.New("needs_release")
 )
 
 type Config struct {
@@ -234,8 +237,8 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 func (s *Store) GetUserByNIS(ctx context.Context, nis string) (*User, error) {
 	var u User
 	err := s.readDB.QueryRowContext(ctx,
-		`SELECT id, nis, nama, role, password_hash FROM users WHERE nis = ?`, nis,
-	).Scan(&u.ID, &u.NIS, &u.Nama, &u.Role, &u.PasswordHash)
+		`SELECT id, nis, nama, role, password_hash, pin_hmac FROM users WHERE nis = ?`, nis,
+	).Scan(&u.ID, &u.NIS, &u.Nama, &u.Role, &u.PasswordHash, &u.PinHMAC)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -248,8 +251,8 @@ func (s *Store) GetUserByNIS(ctx context.Context, nis string) (*User, error) {
 func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
 	var u User
 	err := s.readDB.QueryRowContext(ctx,
-		`SELECT id, nis, nama, role, password_hash FROM users WHERE id = ?`, id,
-	).Scan(&u.ID, &u.NIS, &u.Nama, &u.Role, &u.PasswordHash)
+		`SELECT id, nis, nama, role, password_hash, pin_hmac FROM users WHERE id = ?`, id,
+	).Scan(&u.ID, &u.NIS, &u.Nama, &u.Role, &u.PasswordHash, &u.PinHMAC)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -261,7 +264,7 @@ func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
 
 func (s *Store) ListExams(ctx context.Context) ([]Exam, error) {
 	rows, err := s.readDB.QueryContext(ctx,
-		`SELECT id, judul, durasi_menit, mulai, selesai, token, settings_json FROM exams ORDER BY id ASC`,
+		`SELECT id, judul, durasi_menit, mulai, selesai, token, token_active, settings_json FROM exams ORDER BY id ASC`,
 	)
 	if err != nil {
 		return nil, err
@@ -271,9 +274,11 @@ func (s *Store) ListExams(ctx context.Context) ([]Exam, error) {
 	var exams []Exam
 	for rows.Next() {
 		var e Exam
-		if err := rows.Scan(&e.ID, &e.Judul, &e.DurasiMenit, &e.Mulai, &e.Selesai, &e.Token, &e.SettingsJSON); err != nil {
+		var tokActive int
+		if err := rows.Scan(&e.ID, &e.Judul, &e.DurasiMenit, &e.Mulai, &e.Selesai, &e.Token, &tokActive, &e.SettingsJSON); err != nil {
 			return nil, err
 		}
+		e.TokenActive = tokActive != 0
 		exams = append(exams, e)
 	}
 	return exams, rows.Err()
@@ -281,15 +286,17 @@ func (s *Store) ListExams(ctx context.Context) ([]Exam, error) {
 
 func (s *Store) GetExamByID(ctx context.Context, id int64) (*Exam, error) {
 	var e Exam
+	var tokActive int
 	err := s.readDB.QueryRowContext(ctx,
-		`SELECT id, judul, durasi_menit, mulai, selesai, token, settings_json FROM exams WHERE id = ?`, id,
-	).Scan(&e.ID, &e.Judul, &e.DurasiMenit, &e.Mulai, &e.Selesai, &e.Token, &e.SettingsJSON)
+		`SELECT id, judul, durasi_menit, mulai, selesai, token, token_active, settings_json FROM exams WHERE id = ?`, id,
+	).Scan(&e.ID, &e.Judul, &e.DurasiMenit, &e.Mulai, &e.Selesai, &e.Token, &tokActive, &e.SettingsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	e.TokenActive = tokActive != 0
 	return &e, nil
 }
 
@@ -317,8 +324,8 @@ func (s *Store) ListQuestionsByExam(ctx context.Context, examID int64) ([]Questi
 func (s *Store) GetAuthSessionByHash(ctx context.Context, tokenHash string) (*AuthSession, error) {
 	var a AuthSession
 	err := s.readDB.QueryRowContext(ctx,
-		`SELECT token_hash, user_id, perangkat, created_at, last_seen FROM auth_sessions WHERE token_hash = ?`, tokenHash,
-	).Scan(&a.TokenHash, &a.UserID, &a.Perangkat, &a.CreatedAt, &a.LastSeen)
+		`SELECT token_hash, user_id, device_id, perangkat, created_at, last_seen FROM auth_sessions WHERE token_hash = ?`, tokenHash,
+	).Scan(&a.TokenHash, &a.UserID, &a.DeviceID, &a.Perangkat, &a.CreatedAt, &a.LastSeen)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -326,6 +333,61 @@ func (s *Store) GetAuthSessionByHash(ctx context.Context, tokenHash string) (*Au
 		return nil, err
 	}
 	return &a, nil
+}
+
+func (s *Store) HasAnyData(ctx context.Context) (bool, error) {
+	var n int
+	if err := s.readDB.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM users) + (SELECT COUNT(*) FROM exams)`).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func (s *Store) GetSetting(ctx context.Context, key string) (string, error) {
+	var val string
+	err := s.readDB.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return val, err
+}
+
+func (s *Store) SetSetting(ctx context.Context, key, value string) error {
+	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(
+			`INSERT INTO app_settings (key, value) VALUES (?, ?)
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			key, value,
+		)
+		return err
+	})
+}
+
+// EnsureHMACSecret returns override if non-empty, otherwise reads/generates a persistent
+// 32-byte random hex secret stored in app_settings.
+func (s *Store) EnsureHMACSecret(ctx context.Context, override string) (string, error) {
+	if sVal := strings.TrimSpace(override); sVal != "" {
+		return sVal, nil
+	}
+	if existing, err := s.GetSetting(ctx, "hmac_secret"); err == nil && existing != "" {
+		return existing, nil
+	} else if err != nil && !errors.Is(err, ErrNotFound) {
+		return "", err
+	}
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("generate hmac secret: %w", err)
+	}
+	secret := hex.EncodeToString(buf[:])
+	// Use INSERT OR IGNORE so concurrent initializers converge on one secret.
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		_, e := tx.Exec(`INSERT OR IGNORE INTO app_settings (key, value) VALUES ('hmac_secret', ?)`, secret)
+		return e
+	})
+	if err != nil {
+		return "", err
+	}
+	return s.GetSetting(ctx, "hmac_secret")
 }
 
 func (s *Store) GetExamSession(ctx context.Context, examID, userID int64) (*ExamSession, error) {
@@ -413,10 +475,80 @@ func (s *Store) ReplaceAuthSession(ctx context.Context, sess AuthSession) error 
 			return err
 		}
 		_, err := tx.Exec(
-			`INSERT INTO auth_sessions (token_hash, user_id, perangkat, created_at, last_seen) VALUES (?, ?, ?, ?, ?)`,
-			sess.TokenHash, sess.UserID, sess.Perangkat, sess.CreatedAt, sess.LastSeen,
+			`INSERT INTO auth_sessions (token_hash, user_id, device_id, perangkat, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?)`,
+			sess.TokenHash, sess.UserID, sess.DeviceID, sess.Perangkat, sess.CreatedAt, sess.LastSeen,
 		)
 		return err
+	})
+}
+
+// ReplaceAuthSessionWithPolicy enforces single-device takeover protection for students:
+// - Same device_id: immediately replaces old session (refresh / new tab).
+// - Different device_id: if existing session was seen within activeWindowSec, returns ErrNeedsRelease.
+// - Different device_id and quiet > activeWindowSec: allows takeover and replaces old session.
+func (s *Store) ReplaceAuthSessionWithPolicy(ctx context.Context, sess AuthSession, activeWindowSec int64) error {
+	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		var existingDevice string
+		var existingLastSeen int64
+		err := tx.QueryRow(
+			`SELECT device_id, last_seen FROM auth_sessions WHERE user_id = ? ORDER BY last_seen DESC LIMIT 1`,
+			sess.UserID,
+		).Scan(&existingDevice, &existingLastSeen)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			sameDevice := existingDevice != "" && sess.DeviceID != "" && existingDevice == sess.DeviceID
+			if !sameDevice && (sess.CreatedAt-existingLastSeen) <= activeWindowSec {
+				return OpError{Err: ErrNeedsRelease}
+			}
+		}
+
+		if _, err := tx.Exec(`DELETE FROM auth_sessions WHERE user_id = ?`, sess.UserID); err != nil {
+			return err
+		}
+		_, err = tx.Exec(
+			`INSERT INTO auth_sessions (token_hash, user_id, device_id, perangkat, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?)`,
+			sess.TokenHash, sess.UserID, sess.DeviceID, sess.Perangkat, sess.CreatedAt, sess.LastSeen,
+		)
+		return err
+	})
+}
+
+func (s *Store) ReleaseUserAuthSession(ctx context.Context, userID int64) (int64, error) {
+	var deleted int64
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`DELETE FROM auth_sessions WHERE user_id = ?`, userID)
+		if err != nil {
+			return err
+		}
+		deleted, _ = res.RowsAffected()
+		return nil
+	})
+	return deleted, err
+}
+
+func (s *Store) SetExamTokenActive(ctx context.Context, examID int64, active bool, newToken string) error {
+	activeInt := 0
+	if active {
+		activeInt = 1
+	}
+	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		var res sql.Result
+		var err error
+		if strings.TrimSpace(newToken) != "" {
+			res, err = tx.Exec(`UPDATE exams SET token_active = ?, token = ? WHERE id = ?`, activeInt, strings.ToUpper(strings.TrimSpace(newToken)), examID)
+		} else {
+			res, err = tx.Exec(`UPDATE exams SET token_active = ? WHERE id = ?`, activeInt, examID)
+		}
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return OpError{Err: ErrNotFound}
+		}
+		return nil
 	})
 }
 
