@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dashboard Gladi CAT</title>
+<style>
+  :root { font-family: system-ui, -apple-system, sans-serif; color: #111827; background: #f3f4f6; }
+  body { margin: 0; padding: 20px; }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  .card { background: #fff; border-radius: 12px; padding: 20px; box-shadow: 0 2px 10px rgba(0,0,0,.06); margin-bottom: 16px; }
+  h1 { margin: 0 0 6px; font-size: 1.4rem; }
+  .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+  .lamp { display: inline-flex; align-items: center; gap: 10px; padding: 10px 16px; border-radius: 999px; font-weight: 700; font-size: 1rem; }
+  .lamp.green { background: #dcfce7; color: #166534; }
+  .lamp.yellow { background: #fef9c3; color: #854d0e; }
+  .lamp.red { background: #fee2e2; color: #991b1b; }
+  .lamp.gray { background: #e5e7eb; color: #374151; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 16px 0; }
+  .box { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; }
+  .box .lbl { font-size: .78rem; color: #6b7280; }
+  .box .val { font-size: 1.25rem; font-weight: 700; margin-top: 4px; }
+  button { padding: 9px 14px; border: 0; border-radius: 8px; font-weight: 600; cursor: pointer; }
+  .btn-primary { background: #2563eb; color: #fff; }
+  .btn-danger { background: #dc2626; color: #fff; }
+  .btn-gray { background: #e5e7eb; color: #111827; }
+  table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+  th, td { text-align: left; padding: 8px; border-bottom: 1px solid #e5e7eb; }
+  th { background: #f9fafb; color: #4b5563; }
+  .qr { border: 1px solid #e5e7eb; border-radius: 8px; padding: 6px; background: #fff; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="row">
+      <div>
+        <h1>Dashboard Mode Gladi CAT</h1>
+        <div id="subInfo" style="color:#6b7280;font-size:.9rem;">Memuat data...</div>
+      </div>
+      <div id="lamp" class="lamp gray">BELUM ADA DATA</div>
+    </div>
+    <div class="grid">
+      <div class="box"><div class="lbl">Perangkat Ikut</div><div id="k_dev" class="val">0</div></div>
+      <div class="box"><div class="lbl">Unduh p50</div><div id="k_p50" class="val">-</div></div>
+      <div class="box"><div class="lbl">Unduh p95</div><div id="k_p95" class="val">-</div></div>
+      <div class="box"><div class="lbl">Unduh Maks</div><div id="k_max" class="val">-</div></div>
+      <div class="box"><div class="lbl">Total Retry</div><div id="k_ret" class="val">0</div></div>
+      <div class="box"><div class="lbl">Total Gagal</div><div id="k_fail" class="val">0</div></div>
+    </div>
+    <div class="row">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn-primary" id="btnRefresh">Segarkan</button>
+        <button class="btn-gray" id="btnToggle">Toggle Gladi</button>
+        <button class="btn-danger" id="btnClear">Hapus Data Gladi</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;">
+        <img class="qr" src="/qr" alt="QR Gladi" width="110" height="110">
+        <div style="font-size:.82rem;color:#4b5563;">Scan QR di HP untuk membuka<br><b>/gladi</b> (<a href="/qr" target="_blank">Buka PNG</a>)</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2 style="margin:0 0 12px;font-size:1.1rem;">Laporan Perangkat Terbaru</h2>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr><th>Device ID</th><th>Unduh (dtk)</th><th>Ukuran</th><th>Simpan p50/p95</th><th>Retry</th><th>Gagal</th><th>Perangkat</th></tr>
+        </thead>
+        <tbody id="tbody"><tr><td colspan="7">Belum ada laporan.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+<script>
+let currentEnabled = false;
+let currentExamID = 1;
+
+async function loadSummary() {
+  const res = await fetch('/api/gladi/summary', { cache: 'no-store' });
+  if (res.status === 401 || res.status === 403) {
+    location.reload();
+    return;
+  }
+  const d = await res.json();
+  currentEnabled = !!d.gladi_enabled;
+  currentExamID = d.exam_id || 1;
+  document.getElementById('subInfo').textContent =
+    'Status Gladi: ' + (currentEnabled ? 'AKTIF' : 'NONAKTIF') +
+    ' | Ambang Hijau < ' + d.thresholds.green_max_sec + ' dtk, Kuning < ' + d.thresholds.yellow_max_sec + ' dtk';
+  document.getElementById('btnToggle').textContent = currentEnabled ? 'Nonaktifkan Gladi' : 'Aktifkan Gladi';
+
+  const lamp = document.getElementById('lamp');
+  if (d.report_count === 0) {
+    lamp.className = 'lamp gray'; lamp.textContent = 'BELUM ADA DATA';
+  } else if (d.traffic_light === 'green') {
+    lamp.className = 'lamp green'; lamp.textContent = 'HIJAU — SIAP UJIAN';
+  } else if (d.traffic_light === 'yellow') {
+    lamp.className = 'lamp yellow'; lamp.textContent = 'KUNING — PERLU PERHATIAN';
+  } else {
+    lamp.className = 'lamp red'; lamp.textContent = 'MERAH — BELUM LAYAK';
+  }
+
+  document.getElementById('k_dev').textContent = d.device_count + ' (' + d.report_count + ' lap)';
+  document.getElementById('k_p50').textContent = d.report_count ? (d.download_p50_ms / 1000).toFixed(2) + ' dtk' : '-';
+  document.getElementById('k_p95').textContent = d.report_count ? (d.download_p95_ms / 1000).toFixed(2) + ' dtk' : '-';
+  document.getElementById('k_max').textContent = d.report_count ? (d.download_max_ms / 1000).toFixed(2) + ' dtk' : '-';
+  document.getElementById('k_ret').textContent = d.total_retries;
+  document.getElementById('k_fail').textContent = d.total_failures;
+
+  const tb = document.getElementById('tbody');
+  if (!d.reports || !d.reports.length) {
+    tb.innerHTML = '<tr><td colspan="7">Belum ada laporan.</td></tr>';
+  } else {
+    tb.innerHTML = d.reports.map(r =>
+      '<tr>' +
+      '<td>' + esc(r.device_id) + '</td>' +
+      '<td>' + (r.download_ms / 1000).toFixed(2) + '</td>' +
+      '<td>' + Math.round(r.download_bytes / 1024) + ' KB</td>' +
+      '<td>' + r.save_p50_ms + ' / ' + r.save_p95_ms + ' ms</td>' +
+      '<td>' + r.retries + '</td>' +
+      '<td>' + r.failures + '</td>' +
+      '<td style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(r.user_agent) + '</td>' +
+      '</tr>'
+    ).join('');
+  }
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+document.getElementById('btnRefresh').addEventListener('click', loadSummary);
+document.getElementById('btnToggle').addEventListener('click', async () => {
+  await fetch('/api/proktor/gladi/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: !currentEnabled, exam_id: currentExamID })
+  });
+  loadSummary();
+});
+document.getElementById('btnClear').addEventListener('click', async () => {
+  if (!confirm('Hapus seluruh laporan gladi?')) return;
+  await fetch('/api/gladi/reports', { method: 'DELETE' });
+  loadSummary();
+});
+
+loadSummary();
+setInterval(loadSummary, 5000);
+</script>
+</body>
+</html>

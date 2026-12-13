@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gladi CAT Sekolah</title>
+<style>
+  :root { font-family: system-ui, -apple-system, sans-serif; color: #111827; background: #f3f4f6; }
+  body { margin: 0; padding: 16px; display: flex; justify-content: center; }
+  .card { width: 100%; max-width: 460px; background: #fff; border-radius: 12px; padding: 20px; box-shadow: 0 2px 10px rgba(0,0,0,.08); }
+  h1 { font-size: 1.25rem; margin: 0 0 8px; }
+  p { font-size: .92rem; color: #4b5563; margin: 0 0 16px; line-height: 1.45; }
+  .bar-wrap { width: 100%; height: 12px; background: #e5e7eb; border-radius: 999px; overflow: hidden; margin: 12px 0; }
+  .bar { height: 100%; width: 0%; background: #2563eb; transition: width .2s ease; }
+  .status { font-weight: 600; font-size: .95rem; margin: 8px 0; }
+  .ok { color: #15803d; } .err { color: #b91c1c; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 14px; }
+  .box { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px; }
+  .box .lbl { font-size: .75rem; color: #6b7280; }
+  .box .val { font-size: 1.05rem; font-weight: 700; margin-top: 2px; }
+  button { width: 100%; margin-top: 16px; padding: 12px; border: 0; border-radius: 8px; background: #2563eb; color: #fff; font-size: 1rem; font-weight: 600; cursor: pointer; }
+  button:disabled { background: #9ca3af; cursor: not-allowed; }
+  .dev { font-size: .78rem; color: #6b7280; margin-top: 12px; word-break: break-all; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Uji Gladi Jaringan &amp; Server CAT</h1>
+  <p>Halaman ini mengunduh paket soal &amp; gambar gladi lalu mengirim simulasi simpan jawaban dan heartbeat untuk mengukur kesiapan WiFi dan server sekolah.</p>
+  <div class="bar-wrap"><div id="bar" class="bar"></div></div>
+  <div id="status" class="status">Memulai simulasi gladi...</div>
+  <div class="grid">
+    <div class="box"><div class="lbl">Waktu Unduh</div><div id="m_dl" class="val">-</div></div>
+    <div class="box"><div class="lbl">Ukuran Unduh</div><div id="m_bytes" class="val">-</div></div>
+    <div class="box"><div class="lbl">Simpan p50 / p95</div><div id="m_save" class="val">-</div></div>
+    <div class="box"><div class="lbl">Retry / Gagal</div><div id="m_err" class="val">-</div></div>
+  </div>
+  <button id="btnRun" disabled>Ulangi Gladi</button>
+  <div id="devInfo" class="dev"></div>
+</div>
+<script>
+(function () {
+  const bar = document.getElementById('bar');
+  const statusEl = document.getElementById('status');
+  const btn = document.getElementById('btnRun');
+  const devInfo = document.getElementById('devInfo');
+
+  function getDeviceId() {
+    try {
+      let id = localStorage.getItem('cat_gladi_device_id');
+      if (!id) {
+        id = 'hp-' + Math.random().toString(36).slice(2, 10) + '-' + Date.now().toString(36);
+        localStorage.setItem('cat_gladi_device_id', id);
+      }
+      return id;
+    } catch (_) {
+      return 'hp-' + Math.random().toString(36).slice(2, 10);
+    }
+  }
+
+  function compactUA() {
+    const ua = navigator.userAgent || '';
+    return ua.length > 140 ? ua.slice(0, 140) : ua;
+  }
+
+  function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+  function percentile(arr, q) {
+    if (!arr.length) return 0;
+    const s = arr.slice().sort((a, b) => a - b);
+    const idx = Math.min(s.length - 1, Math.max(0, Math.ceil(s.length * q) - 1));
+    return Math.round(s[idx] * 100) / 100;
+  }
+
+  async function fetchWithRetry(url, opts, counters) {
+    const maxRetries = 5;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (attempt > 0) {
+        counters.retries++;
+        const base = 200 * Math.pow(2, attempt - 1);
+        const jitter = Math.random() * (base * 0.5);
+        await sleep(base + jitter);
+      }
+      try {
+        const res = await fetch(url, opts);
+        if (res.status === 429 || res.status >= 500) {
+          if (attempt === maxRetries) { counters.failures++; return res; }
+          continue;
+        }
+        return res;
+      } catch (e) {
+        if (attempt === maxRetries) { counters.failures++; throw e; }
+      }
+    }
+  }
+
+  async function runGladi() {
+    btn.disabled = true;
+    statusEl.className = 'status';
+    bar.style.width = '5%';
+    const deviceId = getDeviceId();
+    devInfo.textContent = 'Device ID: ' + deviceId;
+
+    const counters = { retries: 0, failures: 0 };
+    const saveDurs = [];
+    let totalBytes = 0;
+
+    try {
+      statusEl.textContent = '1/4 Mengunduh paket soal & gambar gladi...';
+      const dlStart = performance.now();
+      const packRes = await fetchWithRetry('/api/gladi/pack', { cache: 'no-store' }, counters);
+      if (!packRes || !packRes.ok) throw new Error('Gagal mengunduh paket gladi (HTTP ' + (packRes ? packRes.status : 0) + ')');
+      const packBuf = await packRes.arrayBuffer();
+      totalBytes += packBuf.byteLength;
+      const pack = JSON.parse(new TextDecoder().decode(packBuf));
+      const questions = pack.questions || [];
+      const mediaFiles = questions.map(q => q.media).filter(Boolean);
+
+      for (let i = 0; i < mediaFiles.length; i++) {
+        bar.style.width = Math.round(10 + (45 * (i + 1) / Math.max(1, mediaFiles.length))) + '%';
+        const mRes = await fetchWithRetry('/media/' + encodeURIComponent(mediaFiles[i]) + '?gladi=' + Date.now(), { cache: 'no-store' }, counters);
+        if (mRes && mRes.ok) {
+          const buf = await mRes.arrayBuffer();
+          totalBytes += buf.byteLength;
+        } else {
+          counters.failures++;
+        }
+      }
+      const dlMs = Math.round((performance.now() - dlStart) * 100) / 100;
+      document.getElementById('m_dl').textContent = (dlMs / 1000).toFixed(2) + ' dtk';
+      document.getElementById('m_bytes').textContent = (totalBytes / 1024).toFixed(0) + ' KB';
+
+      statusEl.textContent = '2/4 Menguji simpan jawaban & heartbeat...';
+      const sampleCount = Math.min(8, Math.max(1, questions.length));
+      const choices = ['A', 'B', 'C', 'D', 'E'];
+      for (let i = 0; i < sampleCount; i++) {
+        bar.style.width = Math.round(55 + (30 * (i + 1) / sampleCount)) + '%';
+        const qid = questions[i] ? questions[i].id : (i + 1);
+        const t0 = performance.now();
+        const aRes = await fetchWithRetry('/api/gladi/answer', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ device_id: deviceId, question_id: qid, jawaban: choices[i % choices.length] })
+        }, counters);
+        const dur = performance.now() - t0;
+        if (aRes && aRes.ok) {
+          saveDurs.push(dur);
+        } else {
+          counters.failures++;
+        }
+        if (i === 3 || i === sampleCount - 1) {
+          const hbRes = await fetchWithRetry('/api/gladi/heartbeat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ device_id: deviceId })
+          }, counters);
+          if (!hbRes || !hbRes.ok) counters.failures++;
+        }
+        await sleep(150);
+      }
+
+      const p50 = percentile(saveDurs, 0.50);
+      const p95 = percentile(saveDurs, 0.95);
+      document.getElementById('m_save').textContent = p50 + ' / ' + p95 + ' ms';
+      document.getElementById('m_err').textContent = counters.retries + ' / ' + counters.failures;
+
+      statusEl.textContent = '3/4 Mengirim laporan gladi ke server...';
+      bar.style.width = '92%';
+      const repRes = await fetchWithRetry('/api/gladi/report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          device_id: deviceId,
+          user_agent: compactUA(),
+          download_ms: dlMs,
+          download_bytes: totalBytes,
+          save_p50_ms: p50,
+          save_p95_ms: p95,
+          retries: counters.retries,
+          failures: counters.failures
+        })
+      }, counters);
+      if (!repRes || !repRes.ok) throw new Error('Gagal mengirim laporan gladi');
+
+      bar.style.width = '100%';
+      statusEl.textContent = 'SELESAI — Laporan perangkat berhasil diterima server!';
+      statusEl.className = 'status ok';
+    } catch (err) {
+      statusEl.textContent = 'GAGAL: ' + (err && err.message ? err.message : String(err));
+      statusEl.className = 'status err';
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  btn.addEventListener('click', runGladi);
+  runGladi();
+})();
+</script>
+</body>
+</html>

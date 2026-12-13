@@ -552,6 +552,52 @@ func (s *Store) SetExamTokenActive(ctx context.Context, examID int64, active boo
 	})
 }
 
+func (s *Store) InsertGladiReport(ctx context.Context, rep GladiReport) error {
+	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(
+			`INSERT INTO gladi_reports (device_id, user_agent, download_ms, download_bytes, save_p50_ms, save_p95_ms, retries, failures, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			rep.DeviceID, rep.UserAgent, rep.DownloadMs, rep.DownloadBytes,
+			rep.SaveP50Ms, rep.SaveP95Ms, rep.Retries, rep.Failures, rep.CreatedAt,
+		)
+		return err
+	})
+}
+
+func (s *Store) ListGladiReports(ctx context.Context) ([]GladiReport, error) {
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id, device_id, user_agent, download_ms, download_bytes, save_p50_ms, save_p95_ms, retries, failures, created_at
+		 FROM gladi_reports ORDER BY id DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []GladiReport
+	for rows.Next() {
+		var r GladiReport
+		if err := rows.Scan(&r.ID, &r.DeviceID, &r.UserAgent, &r.DownloadMs, &r.DownloadBytes, &r.SaveP50Ms, &r.SaveP95Ms, &r.Retries, &r.Failures, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		list = append(list, r)
+	}
+	return list, rows.Err()
+}
+
+func (s *Store) ClearGladiReports(ctx context.Context) (int64, error) {
+	var deleted int64
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`DELETE FROM gladi_reports`)
+		if err != nil {
+			return err
+		}
+		deleted, _ = res.RowsAffected()
+		return nil
+	})
+	return deleted, err
+}
+
 func (s *Store) UpdateLastSeen(ctx context.Context, tokenHash string, nowUnix int64) error {
 	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`UPDATE auth_sessions SET last_seen = ? WHERE token_hash = ?`, nowUnix, tokenHash)

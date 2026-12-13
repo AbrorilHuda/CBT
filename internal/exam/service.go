@@ -172,6 +172,65 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 	}, nil
 }
 
+type GladiPackResponse struct {
+	ExamID    int64             `json:"exam_id"`
+	Judul     string            `json:"judul"`
+	Questions []StudentQuestion `json:"questions"`
+}
+
+// GetGladiPack returns the student-safe question bundle (strictly without `kunci`)
+// matching the selected exam's question count and media payload for field rehearsal.
+func (s *Service) GetGladiPack(ctx context.Context, examID int64) (*GladiPackResponse, error) {
+	var ex *store.Exam
+	var err error
+	if examID > 0 {
+		ex, err = s.store.GetExamByID(ctx, examID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, ErrExamNotFound
+			}
+			return nil, err
+		}
+	} else {
+		exams, lErr := s.store.ListExams(ctx)
+		if lErr != nil {
+			return nil, lErr
+		}
+		if len(exams) == 0 {
+			return nil, ErrExamNotFound
+		}
+		ex = &exams[0]
+	}
+
+	questions, err := s.store.ListQuestionsByExam(ctx, ex.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]StudentQuestion, 0, len(questions))
+	for _, q := range questions {
+		var gid *string
+		if q.GroupID.Valid && q.GroupID.String != "" {
+			v := q.GroupID.String
+			gid = &v
+		}
+		out = append(out, StudentQuestion{
+			ID:      q.ID,
+			Tipe:    q.Tipe,
+			Isi:     q.Isi,
+			Opsi:    json.RawMessage(q.OpsiJSON),
+			Poin:    q.Poin,
+			GroupID: gid,
+			Media:   q.Media,
+		})
+	}
+	return &GladiPackResponse{
+		ExamID:    ex.ID,
+		Judul:     ex.Judul,
+		Questions: out,
+	}, nil
+}
+
 type SaveAnswersResponse struct {
 	Saved            int   `json:"saved"`
 	RemainingSeconds int64 `json:"remaining_seconds"`

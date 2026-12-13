@@ -732,3 +732,100 @@ func TestProktorExamTokenToggleAndLoginRateLimit(t *testing.T) {
 		t.Fatalf("expected Retry-After header on 429 response")
 	}
 }
+
+func TestGladiModeSecurityDashboardAndQR(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// 1. Disabled by default -> /gladi and /api/gladi/pack return 404
+	recOff := httptest.NewRecorder()
+	env.handler.ServeHTTP(recOff, httptest.NewRequest(http.MethodGet, "/gladi", nil))
+	if recOff.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when gladi disabled, got %d", recOff.Code)
+	}
+
+	// 2. Dashboard requires admin/proktor auth -> 401 without cookie
+	recDashUnauth := httptest.NewRecorder()
+	env.handler.ServeHTTP(recDashUnauth, httptest.NewRequest(http.MethodGet, "/gladi/dashboard", nil))
+	if recDashUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /gladi/dashboard without login, got %d", recDashUnauth.Code)
+	}
+
+	// 3. Admin enables gladi via /api/proktor/gladi/config
+	adminCookie := env.loginAdmin(t)
+	reqToggle := httptest.NewRequest(http.MethodPost, "/api/proktor/gladi/config", strings.NewReader(`{"enabled":true,"exam_id":1}`))
+	reqToggle.AddCookie(adminCookie)
+	recToggle := httptest.NewRecorder()
+	env.handler.ServeHTTP(recToggle, reqToggle)
+	if recToggle.Code != http.StatusOK {
+		t.Fatalf("expected 200 enabling gladi, got %d: %s", recToggle.Code, recToggle.Body.String())
+	}
+
+	// 4. GET /gladi returns embedded HTML page
+	recPage := httptest.NewRecorder()
+	env.handler.ServeHTTP(recPage, httptest.NewRequest(http.MethodGet, "/gladi", nil))
+	if recPage.Code != http.StatusOK || !strings.Contains(recPage.Body.String(), "Gladi") {
+		t.Fatalf("expected 200 HTML on /gladi, got %d", recPage.Code)
+	}
+
+	// 5. GET /api/gladi/pack returns exam questions WITHOUT `kunci`
+	recPack := httptest.NewRecorder()
+	env.handler.ServeHTTP(recPack, httptest.NewRequest(http.MethodGet, "/api/gladi/pack", nil))
+	if recPack.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/gladi/pack, got %d: %s", recPack.Code, recPack.Body.String())
+	}
+	if strings.Contains(strings.ToLower(recPack.Body.String()), "kunci") {
+		t.Fatalf("SECURITY VIOLATION: /api/gladi/pack leaked 'kunci': %s", recPack.Body.String())
+	}
+
+	// 6. Gladi answer, heartbeat, and report submission
+	recAns := httptest.NewRecorder()
+	env.handler.ServeHTTP(recAns, httptest.NewRequest(http.MethodPut, "/api/gladi/answer", strings.NewReader(`{"device_id":"hp-test-1","question_id":1,"jawaban":"A"}`)))
+	if recAns.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/gladi/answer, got %d", recAns.Code)
+	}
+	recHB := httptest.NewRecorder()
+	env.handler.ServeHTTP(recHB, httptest.NewRequest(http.MethodPost, "/api/gladi/heartbeat", strings.NewReader(`{"device_id":"hp-test-1"}`)))
+	if recHB.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/gladi/heartbeat, got %d", recHB.Code)
+	}
+	recRep := httptest.NewRecorder()
+	env.handler.ServeHTTP(recRep, httptest.NewRequest(http.MethodPost, "/api/gladi/report", strings.NewReader(`{"device_id":"hp-test-1","user_agent":"Android","download_ms":1250,"download_bytes":1500000,"save_p50_ms":4.5,"save_p95_ms":9.2,"retries":0,"failures":0}`)))
+	if recRep.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/gladi/report, got %d: %s", recRep.Code, recRep.Body.String())
+	}
+
+	// 7. Admin summary shows 1 device, green traffic light; then clear works
+	reqSum := httptest.NewRequest(http.MethodGet, "/api/gladi/summary", nil)
+	reqSum.AddCookie(adminCookie)
+	recSum := httptest.NewRecorder()
+	env.handler.ServeHTTP(recSum, reqSum)
+	if recSum.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/gladi/summary, got %d", recSum.Code)
+	}
+	var sumOut struct {
+		DeviceCount  int    `json:"device_count"`
+		TrafficLight string `json:"traffic_light"`
+	}
+	_ = json.Unmarshal(recSum.Body.Bytes(), &sumOut)
+	if sumOut.DeviceCount != 1 || sumOut.TrafficLight != "green" {
+		t.Fatalf("expected device_count=1 traffic_light=green, got %+v", sumOut)
+	}
+
+	reqClr := httptest.NewRequest(http.MethodDelete, "/api/gladi/reports", nil)
+	reqClr.AddCookie(adminCookie)
+	recClr := httptest.NewRecorder()
+	env.handler.ServeHTTP(recClr, reqClr)
+	if recClr.Code != http.StatusOK {
+		t.Fatalf("expected 200 on DELETE /api/gladi/reports, got %d", recClr.Code)
+	}
+
+	// 8. QR PNG endpoint returns valid PNG magic bytes
+	recQR := httptest.NewRecorder()
+	env.handler.ServeHTTP(recQR, httptest.NewRequest(http.MethodGet, "/qr", nil))
+	if recQR.Code != http.StatusOK || recQR.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("expected 200 image/png on /qr, got %d %q", recQR.Code, recQR.Header().Get("Content-Type"))
+	}
+	if !bytes.HasPrefix(recQR.Body.Bytes(), []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatalf("expected valid PNG header on /qr")
+	}
+}

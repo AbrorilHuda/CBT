@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -32,9 +33,13 @@ type Config struct {
 	DebugSecret         string `json:"debug_secret"`
 	HMACSecret          string `json:"hmac_secret"`
 	SessionActiveWindow string `json:"session_active_window"`
-	LoginMaxFail        int    `json:"login_max_fail"`
-	LoginLockout        string `json:"login_lockout"`
-	LogLevel            string `json:"log_level"`
+	LoginMaxFail        int     `json:"login_max_fail"`
+	LoginLockout        string  `json:"login_lockout"`
+	GladiEnabled        bool    `json:"gladi"`
+	GladiExamID         int64   `json:"gladi_exam_id"`
+	GladiGreenSec       float64 `json:"gladi_green_sec"`
+	GladiYellowSec      float64 `json:"gladi_yellow_sec"`
+	LogLevel            string  `json:"log_level"`
 }
 
 type parsedConfig struct {
@@ -55,6 +60,8 @@ func loadConfig() (parsedConfig, error) {
 		SessionActiveWindow: "90s",
 		LoginMaxFail:        5,
 		LoginLockout:        "60s",
+		GladiGreenSec:       15,
+		GladiYellowSec:      40,
 		LogLevel:            "info",
 	}
 
@@ -70,6 +77,10 @@ func loadConfig() (parsedConfig, error) {
 	activeWindow := flag.String("session-active-window", "", "seconds/duration before another device can take over a quiet student session (default 90s)")
 	loginMaxFail := flag.Int("login-max-fail", -1, "max failed login attempts per NIS/IP before lockout (0 disables, default 5)")
 	loginLockout := flag.String("login-lockout", "", "login rate-limit lockout duration (default 60s)")
+	gladiFlag := flag.Bool("gladi", false, "enable field rehearsal mode (/gladi, /api/gladi/*)")
+	gladiExamID := flag.Int64("gladi-exam", 0, "exam ID used for gladi bundle (default: first exam)")
+	gladiGreen := flag.Float64("gladi-green", 0, "gladi dashboard green p95 download threshold in seconds (default 15)")
+	gladiYellow := flag.Float64("gladi-yellow", 0, "gladi dashboard yellow p95 download threshold in seconds (default 40)")
 	logLevel := flag.String("log-level", "", "log level: debug|info|warn|error (default info)")
 	flag.Parse()
 
@@ -121,6 +132,9 @@ func loadConfig() (parsedConfig, error) {
 	if v := os.Getenv("CAT_LOGIN_LOCKOUT"); v != "" {
 		cfg.LoginLockout = v
 	}
+	if v := os.Getenv("CAT_GLADI"); v == "1" || strings.EqualFold(v, "true") {
+		cfg.GladiEnabled = true
+	}
 	if v := os.Getenv("CAT_LOG_LEVEL"); v != "" {
 		cfg.LogLevel = v
 	}
@@ -158,6 +172,18 @@ func loadConfig() (parsedConfig, error) {
 	}
 	if *loginLockout != "" {
 		cfg.LoginLockout = *loginLockout
+	}
+	if *gladiFlag {
+		cfg.GladiEnabled = true
+	}
+	if *gladiExamID > 0 {
+		cfg.GladiExamID = *gladiExamID
+	}
+	if *gladiGreen > 0 {
+		cfg.GladiGreenSec = *gladiGreen
+	}
+	if *gladiYellow > 0 {
+		cfg.GladiYellowSec = *gladiYellow
 	}
 	if *logLevel != "" {
 		cfg.LogLevel = *logLevel
@@ -241,11 +267,15 @@ func main() {
 	rateLimiter := auth.NewLoginRateLimiter(cfg.LoginMaxFail, pc.loginLockout)
 	examSvc := exam.NewService(st)
 	api := httpapi.NewServer(st, authSvc, examSvc, httpapi.ServerOptions{
-		MediaDir:    cfg.MediaDir,
-		DebugSecret: cfg.DebugSecret,
-		Metrics:     reg,
-		RateLimiter: rateLimiter,
-		Logger:      logger,
+		MediaDir:       cfg.MediaDir,
+		DebugSecret:    cfg.DebugSecret,
+		GladiEnabled:   cfg.GladiEnabled,
+		GladiExamID:    cfg.GladiExamID,
+		GladiGreenSec:  cfg.GladiGreenSec,
+		GladiYellowSec: cfg.GladiYellowSec,
+		Metrics:        reg,
+		RateLimiter:    rateLimiter,
+		Logger:         logger,
 	})
 
 	autoCtx, autoCancel := context.WithCancel(context.Background())
@@ -276,6 +306,11 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
 	go func() {
+		lanIPs := httpapi.DetectLANIPs()
+		_, port, _ := net.SplitHostPort(cfg.Addr)
+		if port == "" {
+			port = "8080"
+		}
 		logger.Info("CAT server starting",
 			"addr", cfg.Addr,
 			"db", cfg.DBPath,
@@ -283,7 +318,12 @@ func main() {
 			"sync", st.SyncMode(),
 			"batch_size", cfg.BatchSize,
 			"batch_linger", batchLinger.String(),
+			"gladi", cfg.GladiEnabled,
+			"lan_ips", lanIPs,
 		)
+		for _, ip := range lanIPs {
+			fmt.Fprintf(os.Stderr, "  LAN URL : http://%s:%s/gladi  (Dashboard: http://%s:%s/gladi/dashboard | QR: http://%s:%s/qr)\n", ip, port, ip, port, ip, port)
+		}
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server error", "err", err)
 			os.Exit(1)

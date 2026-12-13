@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"cat-aida/internal/auth"
@@ -27,23 +28,32 @@ const (
 )
 
 type Server struct {
-	authSvc     *auth.Service
-	examSvc     *exam.Service
-	store       *store.Store
-	metrics     *metrics.Registry
-	rateLimiter *auth.LoginRateLimiter
-	mediaDir    string
-	debugSecret string
-	logger      *slog.Logger
-	mux         *http.ServeMux
+	authSvc        *auth.Service
+	examSvc        *exam.Service
+	store          *store.Store
+	metrics        *metrics.Registry
+	rateLimiter    *auth.LoginRateLimiter
+	mediaDir       string
+	debugSecret    string
+	gladiMu        sync.RWMutex
+	gladiEnabled   bool
+	gladiExamID    int64
+	gladiGreenSec  float64
+	gladiYellowSec float64
+	logger         *slog.Logger
+	mux            *http.ServeMux
 }
 
 type ServerOptions struct {
-	MediaDir    string
-	DebugSecret string
-	Metrics     *metrics.Registry
-	RateLimiter *auth.LoginRateLimiter
-	Logger      *slog.Logger
+	MediaDir       string
+	DebugSecret    string
+	GladiEnabled   bool
+	GladiExamID    int64
+	GladiGreenSec  float64
+	GladiYellowSec float64
+	Metrics        *metrics.Registry
+	RateLimiter    *auth.LoginRateLimiter
+	Logger         *slog.Logger
 }
 
 func NewServer(st *store.Store, authSvc *auth.Service, examSvc *exam.Service, opts ServerOptions) *Server {
@@ -59,16 +69,28 @@ func NewServer(st *store.Store, authSvc *auth.Service, examSvc *exam.Service, op
 	if rl == nil {
 		rl = auth.NewLoginRateLimiter(5, 60*time.Second)
 	}
+	greenSec := opts.GladiGreenSec
+	if greenSec <= 0 {
+		greenSec = 15
+	}
+	yellowSec := opts.GladiYellowSec
+	if yellowSec <= 0 {
+		yellowSec = 40
+	}
 	s := &Server{
-		authSvc:     authSvc,
-		examSvc:     examSvc,
-		store:       st,
-		metrics:     reg,
-		rateLimiter: rl,
-		mediaDir:    opts.MediaDir,
-		debugSecret: opts.DebugSecret,
-		logger:      logger,
-		mux:         http.NewServeMux(),
+		authSvc:        authSvc,
+		examSvc:        examSvc,
+		store:          st,
+		metrics:        reg,
+		rateLimiter:    rl,
+		mediaDir:       opts.MediaDir,
+		debugSecret:    opts.DebugSecret,
+		gladiEnabled:   opts.GladiEnabled,
+		gladiExamID:    opts.GladiExamID,
+		gladiGreenSec:  greenSec,
+		gladiYellowSec: yellowSec,
+		logger:         logger,
+		mux:            http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -93,6 +115,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/sessions/{id}/submit", s.instrument("submit", s.requireStudent(http.HandlerFunc(s.handleSubmitExam))))
 	s.mux.Handle("POST /api/proktor/users/{id}/release", s.instrument("proktor_release", s.requireProktor(http.HandlerFunc(s.handleProktorRelease))))
 	s.mux.Handle("POST /api/proktor/exams/{id}/token", s.instrument("proktor_exam_token", s.requireProktor(http.HandlerFunc(s.handleProktorExamToken))))
+	s.registerGladiRoutes()
 
 	if s.mediaDir != "" {
 		fs := http.StripPrefix("/media/", http.FileServer(http.Dir(s.mediaDir)))
