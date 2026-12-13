@@ -1,10 +1,11 @@
 name: CI
 
 on:
-  # push:
-  #   branches: [ master, main ]
-  # pull_request:
-  #   branches: [ master, main ]
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
   test-and-build:
@@ -22,7 +23,7 @@ jobs:
         run: go vet ./...
 
       - name: Go Test with Race Detector
-        run: go test -race -v ./...
+        run: go test -race -count=1 -v ./...
 
       - name: Cross-compile Windows amd64 (CGO_ENABLED=0)
         env:

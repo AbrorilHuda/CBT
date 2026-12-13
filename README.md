@@ -181,7 +181,16 @@ go vet ./...
 go test ./...
 ```
 
-> **Catatan `-race`:** Mesin Windows pengembangan tidak memiliki `gcc`/MinGW sehingga `go test -race ./...` belum dijalankan secara lokal di Windows. Workflow GitHub Actions di [.github/workflows/ci.yml](.github/workflows/ci.yml) disediakan untuk menjalankan `go vet ./...`, `go test -race -v ./...` di runner Linux (`ubuntu-latest`), serta cross-compile `windows/amd64` tanpa CGO.
+> **Catatan `-race`:** Mesin Windows pengembangan tidak memiliki `gcc`/MinGW sehingga `go test -race ./...` belum dijalankan secara lokal di Windows. Workflow GitHub Actions di [.github/workflows/ci.yml](.github/workflows/ci.yml) disediakan untuk menjalankan `go vet ./...`, `go test -race -count=1 -v ./...` di runner Linux (`ubuntu-latest`), serta cross-compile `windows/amd64` tanpa CGO.
+>
+> **Cara memasang CI `-race` di GitHub (3 langkah):**
+> 1. Buat repositori baru (boleh private) di GitHub.
+> 2. Hubungkan dan push dari folder repo ini:
+>    ```cmd
+>    git remote add origin https://github.com/<username>/<nama-repo>.git
+>    git push -u origin main
+>    ```
+> 3. Buka tab **Actions** di GitHub; workflow **CI** akan berjalan otomatis pada setiap `push`/`pull_request`, atau klik **Run workflow** (`workflow_dispatch`) untuk menjalankan `go test -race` secara manual.
 
 ---
 

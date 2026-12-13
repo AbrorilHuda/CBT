@@ -165,4 +165,19 @@ Pengujian aktual dilakukan pada laptop Windows 10 Pro (RAM 8 GB, CPU dual-core i
 | `k6 lonjakan_mulai.js` (sisi klien k6) | 100 | `5s` | default (1 mesin) | 8.45 | 10.04 | *(termasuk 100% 200)* | — | — | — | 0 | 0 | — | **LULUS** (400/400 checks) |
 | `k6 lonjakan_submit.js` (sisi klien k6) | 100 | `5s` | default (1 mesin) | 154.93 | 192.63 | *(termasuk 100% 200)* | 63.68 | — | 84.18 | 0 | 0 | — | **LULUS** (600/600 checks) |
 
+## Verifikasi Pasca-Perbaikan B4: Burst 1000 Klien `stagger=0` (`sync=full`, Afinitas `srv=0xC/High`, Penguji `0x3/BelowNormal`)
+
+Perbaikan B4 (`gzip.BestSpeed` + skip `< 1 KB` + cache paket soal per ujian) menurunkan memori puncak server dari **~916 MB -> 65–86 MB** (~11–14x lebih hemat) dan memangkas latensi sisi server secara drastis. Target tetap dipertahankan (`login p95 < 500 ms`, `start p95 < 2000 ms`, `0` giveup):
+
+| Alat Uji | Klien | Endpoint | Server p50 (ms) | Server p95 (ms) | Server `qwait` p95 (ms) | Server `commit` p95 (ms) | Klien p95 (ms) | Retry / Giveup | Peak RAM (WS / Go sys) | Status (Jujur) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| `cat-loadgen` | 1000 | `login` | 79.41 | **319.63** | 151.92 | 29.75 | 989.98 | 0 / 0 | 86.5 MB / 77.1 MB | Server **LULUS** (<500ms); Klien >500ms (kontensi 1 mesin) |
+| `cat-loadgen` | 1000 | `start` | 432.52 | **693.07** | 394.03 | 41.67 | 1932.75 | 0 / 0 | 86.5 MB / 77.1 MB | **LULUS** (<2000ms) |
+| `cat-loadgen` | 1000 | `ready` | 59.35 | **561.09** | 394.03 | 25.06 | 2214.83 | 0 / 0 | 86.5 MB / 77.1 MB | 0% error (3000/3000 req sukses) |
+| `k6 lonjakan_mulai` | 1000 | `login` | 23.96 | **128.85** | 22.50 | 25.00 | **1440.00** | 0 / 0 | 74.9 MB / 64.6 MB | Server **LULUS** (<500ms); **k6 threshold GAGAL** di sisi klien (1.44s > 500ms) |
+| `k6 lonjakan_mulai` | 1000 | `start` | 183.42 | **332.80** | 138.58 | 23.75 | 1630.00 | 0 / 0 | 74.9 MB / 64.6 MB | **LULUS** (<2000ms) |
+| `k6 lonjakan_mulai` | 1000 | `ready` | 7.68 | **101.35** | 16.82 | 6.76 | — | 0 / 0 | 74.9 MB / 64.6 MB | 4000/4000 checks lulus (0% gagal) |
+
+> **Catatan jujur**: pada kedua alat uji, jalur `retry` tetap tidak terpicu (`0` retry, `0` giveup, `0%` error). Klien `k6` gagal threshold `login p95 < 500 ms` (1.44 s) karena 1000 VU k6 diikat ke 2 logical core (`0x3` `BelowNormal`) pada mesin yang sama, sementara sisi server sendiri memproses `login` p95 dalam `128.85 ms` (`k6`) dan `319.63 ms` (`loadgen`). Uji ini tetap hanya loopback 1 mesin — kapasitas WiFi sekolah tetap wajib diverifikasi dengan Mode Gladi.
+
 
