@@ -46,6 +46,12 @@ function isRetryable(res) {
  * (200ms, 400ms, 800ms, 1600ms, 3200ms; max 5 retries) when RETRY=1.
  */
 export function requestWithRetry(method, url, body, params) {
+  const mergedParams = Object.assign({}, params || {});
+  const hdrs = Object.assign({}, (params && params.headers) || {});
+  if (method !== 'GET' && method !== 'HEAD') {
+    hdrs['X-CAT-Client'] = 'k6-loadtest';
+  }
+  mergedParams.headers = hdrs;
   const maxAttempts = RETRY_ENABLED ? (MAX_RETRIES + 1) : 1;
   let res = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -55,7 +61,7 @@ export function requestWithRetry(method, url, body, params) {
       const jitterMs = Math.random() * (baseMs * 0.5);
       sleep((baseMs + jitterMs) / 1000);
     }
-    res = http.request(method, url, body, params);
+    res = http.request(method, url, body, mergedParams);
     if (!isRetryable(res)) {
       return res;
     }

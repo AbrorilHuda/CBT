@@ -226,6 +226,7 @@ func runLoad(ctx context.Context, baseURL, token string, pins map[string]string,
 			})
 			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/login", bytes.NewReader(loginBody))
 			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-CAT-Client", "cat-crashcheck")
 			resp, err := client.Do(req)
 			if err != nil {
 				totalErrs.Add(1)
@@ -243,6 +244,7 @@ func runLoad(ctx context.Context, baseURL, token string, pins map[string]string,
 
 			// Start
 			startReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/api/exams/%d/start", baseURL, loginOut.ExamID), nil)
+			startReq.Header.Set("X-CAT-Client", "cat-crashcheck")
 			startResp, err := client.Do(startReq)
 			if err != nil {
 				totalErrs.Add(1)
@@ -263,6 +265,7 @@ func runLoad(ctx context.Context, baseURL, token string, pins map[string]string,
 
 			// Ready: paket soal diterima -> timer ujian dimulai oleh server (tanpa ini simpan jawaban ditolak).
 			readyReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/api/sessions/%d/ready", baseURL, startOut.SessionID), nil)
+			readyReq.Header.Set("X-CAT-Client", "cat-crashcheck")
 			readyResp, err := client.Do(readyReq)
 			if err != nil {
 				totalErrs.Add(1)
@@ -295,6 +298,7 @@ func runLoad(ctx context.Context, baseURL, token string, pins map[string]string,
 				})
 				putReq, _ := http.NewRequestWithContext(ctx, http.MethodPut, fmt.Sprintf("%s/api/sessions/%d/answers", baseURL, startOut.SessionID), bytes.NewReader(payload))
 				putReq.Header.Set("Content-Type", "application/json")
+				putReq.Header.Set("X-CAT-Client", "cat-crashcheck")
 				putResp, err := client.Do(putReq)
 				if err != nil {
 					totalErrs.Add(1)

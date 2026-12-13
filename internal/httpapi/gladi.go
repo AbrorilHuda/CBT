@@ -35,7 +35,7 @@ input{border:1px solid #d1d5db}button{border:0;background:#2563eb;color:#fff;fon
 <form id="f"><input id="nis" placeholder="Username (mis. admin)" required><input id="pw" type="password" placeholder="Password" required>
 <div id="err" class="err"></div><button type="submit">Masuk Dashboard Gladi</button></form></div>
 <script>document.getElementById('f').addEventListener('submit',async e=>{e.preventDefault();
-const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
+const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-CAT-Client':'proktor-dashboard'},
 body:JSON.stringify({nis:nis.value,password:pw.value,device_id:'proktor-browser'})});
 if(r.ok){location.reload();}else{const d=await r.json().catch(()=>({}));err.textContent=d.error||'Login gagal';}});</script></body></html>`
 
@@ -47,10 +47,10 @@ func (s *Server) registerGladiRoutes() {
 	s.mux.Handle("POST /api/gladi/heartbeat", s.instrument("gladi_heartbeat", http.HandlerFunc(s.handleGladiHeartbeat)))
 	s.mux.Handle("POST /api/gladi/report", s.instrument("gladi_report", http.HandlerFunc(s.handleGladiReport)))
 
-	s.mux.Handle("GET /gladi/dashboard", s.instrument("gladi_dashboard", http.HandlerFunc(s.handleGladiDashboard)))
-	s.mux.Handle("GET /api/gladi/summary", s.instrument("gladi_summary", s.requireProktor(http.HandlerFunc(s.handleGladiSummary))))
-	s.mux.Handle("DELETE /api/gladi/reports", s.instrument("gladi_clear", s.requireProktor(http.HandlerFunc(s.handleGladiClear))))
-	s.mux.Handle("POST /api/proktor/gladi/config", s.instrument("gladi_config", s.requireProktor(http.HandlerFunc(s.handleGladiConfig))))
+	s.mux.Handle("GET /gladi/dashboard", s.instrument("gladi_dashboard", s.requireAdminCIDR(http.HandlerFunc(s.handleGladiDashboard))))
+	s.mux.Handle("GET /api/gladi/summary", s.instrument("gladi_summary", s.requireAdminCIDR(s.requireProktor(http.HandlerFunc(s.handleGladiSummary)))))
+	s.mux.Handle("DELETE /api/gladi/reports", s.instrument("gladi_clear", s.requireAdminCIDR(s.requireProktor(http.HandlerFunc(s.handleGladiClear)))))
+	s.mux.Handle("POST /api/proktor/gladi/config", s.instrument("gladi_config", s.requireAdminCIDR(s.requireProktor(http.HandlerFunc(s.handleGladiConfig)))))
 	s.mux.Handle("GET /qr", s.instrument("qr", http.HandlerFunc(s.handleQR)))
 }
 

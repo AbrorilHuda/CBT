@@ -117,6 +117,9 @@ func main() {
 			if bodyBytes != nil {
 				req.Header.Set("Content-Type", "application/json")
 			}
+			if method != http.MethodGet && method != http.MethodHead {
+				req.Header.Set("X-CAT-Client", "cat-loadgen")
+			}
 
 			t0 := time.Now()
 			resp, err := hc.Do(req)

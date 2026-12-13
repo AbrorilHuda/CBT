@@ -26,8 +26,10 @@ type testEnv struct {
 	examSvc     *exam.Service
 	rateLimiter *auth.LoginRateLimiter
 	srv         *Server
+	rawHandler  http.Handler
 	handler     http.Handler
 	media       string
+	backupDir   string
 	examID      int64
 	token       string
 	hmacSecret  string
@@ -114,17 +116,36 @@ func setupTestEnv(t *testing.T) *testEnv {
 		}
 	}
 
+	backupDir := filepath.Join(dir, "backups")
 	authSvc := auth.NewService(st, auth.ServiceOptions{
 		HMACSecret:      hmacSecret,
 		ActiveWindowSec: 90,
 	})
 	rl := auth.NewLoginRateLimiter(5, 60*time.Second)
 	examSvc := exam.NewService(st)
+	adminCIDRs, _ := ParseAdminCIDRs("127.0.0.1/32,::1/128")
 	srv := NewServer(st, authSvc, examSvc, ServerOptions{
 		MediaDir:    mediaDir,
 		DebugSecret: "test-debug-secret",
+		AdminCIDRs:  adminCIDRs,
+		BackupDir:   backupDir,
+		BackupKeep:  3,
 		Metrics:     reg,
 		RateLimiter: rl,
+	})
+
+	rawH := srv.Handler()
+	// Convenience wrapper for existing tests that automatically attaches X-CAT-Client and defaults
+	// RemoteAddr to localhost (since httptest.NewRequest uses 192.0.2.1:1234).
+	// Security tests use rawHandler directly to verify CSRF and CIDR rejections.
+	wrappedH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(CSRFHeaderName) == "" {
+			r.Header.Set(CSRFHeaderName, "go-test")
+		}
+		if r.RemoteAddr == "" || strings.HasPrefix(r.RemoteAddr, "192.0.2.") {
+			r.RemoteAddr = "127.0.0.1:55555"
+		}
+		rawH.ServeHTTP(w, r)
 	})
 
 	return &testEnv{
@@ -133,8 +154,10 @@ func setupTestEnv(t *testing.T) *testEnv {
 		examSvc:     examSvc,
 		rateLimiter: rl,
 		srv:         srv,
-		handler:     srv.Handler(),
+		rawHandler:  rawH,
+		handler:     wrappedH,
 		media:       mediaDir,
+		backupDir:   backupDir,
 		examID:      examID,
 		token:       token,
 		hmacSecret:  hmacSecret,
@@ -180,7 +203,7 @@ func (e *testEnv) loginAdmin(t *testing.T) *http.Cookie {
 	t.Helper()
 	body, _ := json.Marshal(map[string]string{"nis": "admin", "password": "secret123", "device_id": "admin-dev"})
 	req := httptest.NewRequest(http.MethodPost, "/api/login", bytes.NewReader(body))
-	req.RemoteAddr = "10.1.1.1:50001"
+	req.RemoteAddr = "127.0.0.1:50001"
 	rec := httptest.NewRecorder()
 	e.handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -1091,28 +1114,38 @@ func TestSetupWizardOnlyActiveWhenNoAdminAndSPARoutes(t *testing.T) {
 	srv := NewServer(st, authSvc, examSvc, ServerOptions{})
 	h := srv.Handler()
 
-	// 1. Fresh DB (no admin) -> GET /setup returns 200 HTML
+	// 1. Fresh DB (no admin) -> GET /setup returns 200 HTML from localhost
 	recPage := httptest.NewRecorder()
-	h.ServeHTTP(recPage, httptest.NewRequest(http.MethodGet, "/setup", nil))
+	reqPage := httptest.NewRequest(http.MethodGet, "/setup", nil)
+	reqPage.RemoteAddr = "127.0.0.1:50000"
+	h.ServeHTTP(recPage, reqPage)
 	if recPage.Code != http.StatusOK || !strings.Contains(recPage.Body.String(), "Wizard Setup Awal") {
-		t.Fatalf("expected 200 setup page on fresh DB, got %d", recPage.Code)
+		t.Fatalf("expected 200 setup page on fresh DB, got %d %s", recPage.Code, recPage.Body.String())
 	}
 
 	// 2. POST /api/setup creates first admin
 	recCreate := httptest.NewRecorder()
-	h.ServeHTTP(recCreate, httptest.NewRequest(http.MethodPost, "/api/setup", strings.NewReader(`{"nis":"admin","nama":"Admin Awal","password":"supersecret123"}`)))
+	reqCreate := httptest.NewRequest(http.MethodPost, "/api/setup", strings.NewReader(`{"nis":"admin","nama":"Admin Awal","password":"supersecret123"}`))
+	reqCreate.RemoteAddr = "127.0.0.1:50000"
+	reqCreate.Header.Set(CSRFHeaderName, "setup-test")
+	h.ServeHTTP(recCreate, reqCreate)
 	if recCreate.Code != http.StatusCreated {
 		t.Fatalf("expected 201 creating initial admin, got %d %s", recCreate.Code, recCreate.Body.String())
 	}
 
 	// 3. After admin exists -> GET /setup returns 404 and POST /api/setup returns 409
 	recPageAfter := httptest.NewRecorder()
-	h.ServeHTTP(recPageAfter, httptest.NewRequest(http.MethodGet, "/setup", nil))
+	reqPageAfter := httptest.NewRequest(http.MethodGet, "/setup", nil)
+	reqPageAfter.RemoteAddr = "127.0.0.1:50000"
+	h.ServeHTTP(recPageAfter, reqPageAfter)
 	if recPageAfter.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on /setup after admin exists, got %d", recPageAfter.Code)
 	}
 	recCreateAfter := httptest.NewRecorder()
-	h.ServeHTTP(recCreateAfter, httptest.NewRequest(http.MethodPost, "/api/setup", strings.NewReader(`{"nis":"admin2","password":"supersecret123"}`)))
+	reqCreateAfter := httptest.NewRequest(http.MethodPost, "/api/setup", strings.NewReader(`{"nis":"admin2","password":"supersecret123"}`))
+	reqCreateAfter.RemoteAddr = "127.0.0.1:50000"
+	reqCreateAfter.Header.Set(CSRFHeaderName, "setup-test")
+	h.ServeHTTP(recCreateAfter, reqCreateAfter)
 	if recCreateAfter.Code != http.StatusConflict {
 		t.Fatalf("expected 409 on second /api/setup, got %d", recCreateAfter.Code)
 	}
@@ -1127,5 +1160,84 @@ func TestSetupWizardOnlyActiveWhenNoAdminAndSPARoutes(t *testing.T) {
 	h.ServeHTTP(recAPI404, httptest.NewRequest(http.MethodGet, "/api/does-not-exist", nil))
 	if recAPI404.Code != http.StatusNotFound || !strings.Contains(recAPI404.Header().Get("Content-Type"), "application/json") {
 		t.Fatalf("expected JSON 404 on unknown /api/*, got %d %q", recAPI404.Code, recAPI404.Header().Get("Content-Type"))
+	}
+}
+
+func TestSecurityCIDRCSRFAndAdminBackup(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// 1. State-changing /api/* without X-CAT-Client header -> 403 csrf_header_required
+	body, _ := json.Marshal(map[string]string{
+		"nis": "NIS0001", "pin": env.pins["NIS0001"], "token_ujian": env.token, "device_id": "d1",
+	})
+	reqNoCSRF := httptest.NewRequest(http.MethodPost, "/api/login", bytes.NewReader(body))
+	reqNoCSRF.RemoteAddr = "127.0.0.1:50000"
+	recNoCSRF := httptest.NewRecorder()
+	env.rawHandler.ServeHTTP(recNoCSRF, reqNoCSRF)
+	if recNoCSRF.Code != http.StatusForbidden || !strings.Contains(recNoCSRF.Body.String(), `"csrf_header_required"`) {
+		t.Fatalf("expected 403 csrf_header_required without X-CAT-Client, got %d %s", recNoCSRF.Code, recNoCSRF.Body.String())
+	}
+
+	// 2. Login cookie MUST be HttpOnly and SameSite=Strict
+	reqLogin := httptest.NewRequest(http.MethodPost, "/api/login", bytes.NewReader(body))
+	reqLogin.RemoteAddr = "127.0.0.1:50000"
+	reqLogin.Header.Set(CSRFHeaderName, "student-web")
+	recLogin := httptest.NewRecorder()
+	env.rawHandler.ServeHTTP(recLogin, reqLogin)
+	if recLogin.Code != http.StatusOK {
+		t.Fatalf("login failed: %d", recLogin.Code)
+	}
+	var sessCookie *http.Cookie
+	for _, c := range recLogin.Result().Cookies() {
+		if c.Name == auth.CookieName {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil || !sessCookie.HttpOnly || sessCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected HttpOnly + SameSite=Strict cookie, got %+v", sessCookie)
+	}
+
+	// 3. Panel and admin endpoints from non-allowed IP (e.g. student phone on WiFi) -> 403 admin_cidr_denied
+	adminCookie := env.loginAdmin(t)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/panel"},
+		{http.MethodGet, "/panel/exams"},
+		{http.MethodGet, "/gladi/dashboard"},
+		{http.MethodPost, "/api/proktor/users/2/release"},
+		{http.MethodPost, "/api/admin/backup"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.RemoteAddr = "192.168.99.50:44444"
+		req.Header.Set(CSRFHeaderName, "proktor-web")
+		req.AddCookie(adminCookie)
+		rec := httptest.NewRecorder()
+		env.rawHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"admin_cidr_denied"`) {
+			t.Fatalf("%s %s from disallowed IP: expected 403 admin_cidr_denied, got %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Admin backup from allowed localhost CIDR succeeds and lists the created backup
+	reqB := httptest.NewRequest(http.MethodPost, "/api/admin/backup", nil)
+	reqB.RemoteAddr = "127.0.0.1:50000"
+	reqB.Header.Set(CSRFHeaderName, "panel-web")
+	reqB.AddCookie(adminCookie)
+	recB := httptest.NewRecorder()
+	env.rawHandler.ServeHTTP(recB, reqB)
+	if recB.Code != http.StatusOK {
+		t.Fatalf("admin backup failed: %d %s", recB.Code, recB.Body.String())
+	}
+	var bRes store.BackupResult
+	if err := json.Unmarshal(recB.Body.Bytes(), &bRes); err != nil || bRes.SizeBytes == 0 {
+		t.Fatalf("unexpected backup response: %s", recB.Body.String())
+	}
+
+	reqList := httptest.NewRequest(http.MethodGet, "/api/admin/backups", nil)
+	reqList.RemoteAddr = "127.0.0.1:50000"
+	reqList.AddCookie(adminCookie)
+	recList := httptest.NewRecorder()
+	env.rawHandler.ServeHTTP(recList, reqList)
+	if recList.Code != http.StatusOK || !strings.Contains(recList.Body.String(), bRes.Filename) {
+		t.Fatalf("expected backup %q in list, got %d %s", bRes.Filename, recList.Code, recList.Body.String())
 	}
 }

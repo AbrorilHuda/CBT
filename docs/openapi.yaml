@@ -33,8 +33,8 @@ components:
     csrfHeader:
       name: X-CAT-Client
       in: header
-      required: false
-      description: Header kustom anti-CSRF untuk permintaan mutasi dari browser (diwajibkan pada mode produksi).
+      required: true
+      description: Header kustom anti-CSRF yang wajib dikirim pada setiap permintaan mutasi (`POST`/`PUT`/`PATCH`/`DELETE`) ke `/api/*`.
       schema:
         type: string
         example: cat-student-web
@@ -48,8 +48,8 @@ components:
           description: |
             Kode stabil: `bad_request`, `unauthorized`, `forbidden`, `not_found`, `invalid_credentials`,
             `needs_release`, `rate_limited`, `exam_not_found`, `exam_not_open`, `session_not_found`,
-            `session_not_ready`, `session_closed`, `answer_too_long`, `gladi_disabled`, `csrf_header_required`,
-            `internal_error`.
+            `session_not_ready`, `session_closed`, `answer_too_long`, `gladi_disabled`,
+            `csrf_header_required`, `admin_cidr_denied`, `setup_completed`, `internal_error`.
           example: session_not_ready
         error:
           type: string
@@ -723,8 +723,10 @@ paths:
 
   /api/proktor/gladi/config:
     post:
-      summary: Aktifkan/nonaktifkan Mode Gladi dan pilih ID ujian gladi (admin/proktor/guru)
+      summary: Aktifkan/nonaktifkan Mode Gladi dan pilih ID ujian gladi (admin/proktor/guru, dibatasi CIDR)
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/csrfHeader'
       requestBody:
         required: true
         content:
@@ -738,3 +740,23 @@ paths:
       responses:
         '200':
           description: Konfigurasi gladi diperbarui
+
+  /api/admin/backup:
+    post:
+      summary: Buat backup konsisten SQLite (VACUUM INTO) sekarang (khusus admin & CIDR terdaftar)
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/csrfHeader'
+      responses:
+        '200':
+          description: Backup konsisten dibuat dan retensi diterapkan
+        '403':
+          description: Ditolak CIDR (`admin_cidr_denied`), CSRF (`csrf_header_required`), atau bukan admin
+
+  /api/admin/backups:
+    get:
+      summary: Daftar berkas backup di folder backup (khusus admin & CIDR terdaftar)
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Daftar berkas `cat-*.db` urut terbaru lebih dulu

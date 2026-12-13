@@ -40,10 +40,13 @@ type Config struct {
 	BatchSize              int
 	BatchLinger            time.Duration
 	HeartbeatFlushInterval time.Duration
+	BackupDir              string
+	BackupKeep             int
 	Metrics                *metrics.Registry
 }
 
 type Store struct {
+	dbPath   string
 	writeDB  *sql.DB
 	readDB   *sql.DB
 	writer   *BatchWriter
@@ -107,7 +110,7 @@ func Open(cfg Config) (*Store, error) {
 		}
 	}
 
-	if err := runMigrations(writeDB); err != nil {
+	if err := runMigrations(writeDB, cfg.BackupDir, cfg.BackupKeep); err != nil {
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
@@ -129,6 +132,7 @@ func Open(cfg Config) (*Store, error) {
 	}
 
 	st := &Store{
+		dbPath:   absPath,
 		writeDB:  writeDB,
 		readDB:   readDB,
 		writer:   NewBatchWriter(writeDB, cfg.BatchSize, cfg.BatchLinger, 8192, cfg.Metrics),
@@ -191,7 +195,7 @@ func (s *Store) ReadDB() *sql.DB {
 	return s.readDB
 }
 
-func runMigrations(db *sql.DB) error {
+func runMigrations(db *sql.DB, backupDir string, backupKeep int) error {
 	const createTable = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version TEXT PRIMARY KEY,
@@ -214,6 +218,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	}
 	sort.Strings(files)
 
+	var pending []string
 	for _, name := range files {
 		var exists int
 		err := db.QueryRow(`SELECT 1 FROM schema_migrations WHERE version = ?`, name).Scan(&exists)
@@ -223,12 +228,22 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("check migration %s: %w", name, err)
 		}
+		pending = append(pending, name)
+	}
+	if len(pending) == 0 {
+		return nil
+	}
 
+	// Automatic consistent backup (VACUUM INTO) before applying pending migrations on an existing DB.
+	if err := backupBeforeMigrations(db, backupDir, backupKeep); err != nil {
+		return fmt.Errorf("pre-migration backup: %w", err)
+	}
+
+	for _, name := range pending {
 		sqlBytes, err := fs.ReadFile(migrations.FS, name)
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", name, err)
 		}
-
 		if err := applyMigration(db, name, string(sqlBytes)); err != nil {
 			return err
 		}

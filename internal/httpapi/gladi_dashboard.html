@@ -135,14 +135,14 @@ document.getElementById('btnRefresh').addEventListener('click', loadSummary);
 document.getElementById('btnToggle').addEventListener('click', async () => {
   await fetch('/api/proktor/gladi/config', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-CAT-Client': 'gladi-dashboard' },
     body: JSON.stringify({ enabled: !currentEnabled, exam_id: currentExamID })
   });
   loadSummary();
 });
 document.getElementById('btnClear').addEventListener('click', async () => {
   if (!confirm('Hapus seluruh laporan gladi?')) return;
-  await fetch('/api/gladi/reports', { method: 'DELETE' });
+  await fetch('/api/gladi/reports', { method: 'DELETE', headers: { 'X-CAT-Client': 'gladi-dashboard' } });
   loadSummary();
 });
 

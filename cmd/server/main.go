@@ -33,6 +33,10 @@ type Config struct {
 	HeartbeatFlushInterval string  `json:"heartbeat_flush_interval"`
 	DebugSecret            string  `json:"debug_secret"`
 	DevProxyURL            string  `json:"dev_proxy"`
+	AdminCIDRs             string  `json:"admin_cidrs"`
+	BackupDir              string  `json:"backup_dir"`
+	BackupInterval         string  `json:"backup_interval"`
+	BackupKeep             int     `json:"backup_keep"`
 	HMACSecret             string  `json:"hmac_secret"`
 	SessionActiveWindow    string  `json:"session_active_window"`
 	WaitingTimeout         string  `json:"waiting_timeout"`
@@ -50,6 +54,7 @@ type parsedConfig struct {
 	cfg            Config
 	batchLinger    time.Duration
 	heartbeatFlush time.Duration
+	backupInterval time.Duration
 	activeWindow   time.Duration
 	loginLockout   time.Duration
 }
@@ -63,6 +68,9 @@ func loadConfig() (parsedConfig, error) {
 		BatchSize:              200,
 		BatchLinger:            "0ms",
 		HeartbeatFlushInterval: "15s",
+		BackupDir:              store.DefaultBackupDir,
+		BackupInterval:         "24h",
+		BackupKeep:             store.DefaultBackupKeep,
 		SessionActiveWindow:    "90s",
 		WaitingTimeout:         "30m",
 		MaxEssayLen:            5000,
@@ -83,6 +91,10 @@ func loadConfig() (parsedConfig, error) {
 	heartbeatFlush := flag.String("heartbeat-flush", "", "interval to flush in-memory heartbeat last_seen to SQLite (default 15s)")
 	debugSecret := flag.String("debug-secret", "", "optional secret header X-Debug-Secret for POST /debug/stats/reset")
 	devProxy := flag.String("dev-proxy", "", "DEV ONLY: proxy non-API routes to frontend dev server (e.g. http://localhost:5173)")
+	adminCIDRs := flag.String("admin-cidrs", "", "comma-separated IPs/CIDRs allowed to access /panel and admin endpoints (default: localhost + host LAN IPs)")
+	backupDir := flag.String("backup-dir", "", "directory for consistent VACUUM INTO backups (default data/backup)")
+	backupInterval := flag.String("backup-interval", "", "scheduled backup interval (default 24h; 0 disables)")
+	backupKeep := flag.Int("backup-keep", 0, "number of backup files to retain (default 7)")
 	hmacSecret := flag.String("hmac-secret", "", "optional HMAC secret for student PIN verification (default: stored in DB)")
 	activeWindow := flag.String("session-active-window", "", "seconds/duration before another device can take over a quiet student session (default 90s)")
 	waitingTimeout := flag.String("waiting-timeout", "", "cancel sessions stuck in menunggu_siap (package never confirmed ready) after this long (default 30m)")
@@ -135,6 +147,20 @@ func loadConfig() (parsedConfig, error) {
 	}
 	if v := os.Getenv("CAT_DEV_PROXY"); v != "" {
 		cfg.DevProxyURL = v
+	}
+	if v := os.Getenv("CAT_ADMIN_CIDRS"); v != "" {
+		cfg.AdminCIDRs = v
+	}
+	if v := os.Getenv("CAT_BACKUP_DIR"); v != "" {
+		cfg.BackupDir = v
+	}
+	if v := os.Getenv("CAT_BACKUP_INTERVAL"); v != "" {
+		cfg.BackupInterval = v
+	}
+	if v := os.Getenv("CAT_BACKUP_KEEP"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.BackupKeep = n
+		}
 	}
 	if v := os.Getenv("CAT_HMAC_SECRET"); v != "" {
 		cfg.HMACSecret = v
@@ -190,6 +216,18 @@ func loadConfig() (parsedConfig, error) {
 	if *devProxy != "" {
 		cfg.DevProxyURL = *devProxy
 	}
+	if *adminCIDRs != "" {
+		cfg.AdminCIDRs = *adminCIDRs
+	}
+	if *backupDir != "" {
+		cfg.BackupDir = *backupDir
+	}
+	if *backupInterval != "" {
+		cfg.BackupInterval = *backupInterval
+	}
+	if *backupKeep > 0 {
+		cfg.BackupKeep = *backupKeep
+	}
 	if *hmacSecret != "" {
 		cfg.HMACSecret = *hmacSecret
 	}
@@ -232,6 +270,13 @@ func loadConfig() (parsedConfig, error) {
 	if err != nil {
 		return parsedConfig{}, err
 	}
+	var backupDur time.Duration
+	if cfg.BackupInterval != "" && cfg.BackupInterval != "0" {
+		backupDur, err = time.ParseDuration(cfg.BackupInterval)
+		if err != nil {
+			return parsedConfig{}, err
+		}
+	}
 	winDur, err := time.ParseDuration(cfg.SessionActiveWindow)
 	if err != nil {
 		return parsedConfig{}, err
@@ -244,6 +289,7 @@ func loadConfig() (parsedConfig, error) {
 		cfg:            cfg,
 		batchLinger:    lingerDur,
 		heartbeatFlush: hbFlushDur,
+		backupInterval: backupDur,
 		activeWindow:   winDur,
 		loginLockout:   lockDur,
 	}, nil
@@ -283,6 +329,8 @@ func main() {
 		BatchSize:              cfg.BatchSize,
 		BatchLinger:            batchLinger,
 		HeartbeatFlushInterval: pc.heartbeatFlush,
+		BackupDir:              cfg.BackupDir,
+		BackupKeep:             cfg.BackupKeep,
 		Metrics:                reg,
 	})
 	if err != nil {
@@ -314,10 +362,18 @@ func main() {
 		os.Exit(1)
 	}
 	examSvc.SetMaxEssayLen(cfg.MaxEssayLen)
+	adminCIDRList, err := httpapi.ParseAdminCIDRs(cfg.AdminCIDRs)
+	if err != nil {
+		logger.Error("invalid admin_cidrs", "value", cfg.AdminCIDRs, "err", err)
+		os.Exit(1)
+	}
 	api := httpapi.NewServer(st, authSvc, examSvc, httpapi.ServerOptions{
 		MediaDir:       cfg.MediaDir,
 		DebugSecret:    cfg.DebugSecret,
 		DevProxyURL:    cfg.DevProxyURL,
+		AdminCIDRs:     adminCIDRList,
+		BackupDir:      cfg.BackupDir,
+		BackupKeep:     cfg.BackupKeep,
 		GladiEnabled:   cfg.GladiEnabled,
 		GladiExamID:    cfg.GladiExamID,
 		GladiGreenSec:  cfg.GladiGreenSec,
@@ -332,6 +388,11 @@ func main() {
 	go func() {
 		defer close(autoDone)
 		examSvc.StartAutoSubmitLoop(autoCtx, 5*time.Second, logger)
+	}()
+	backupDone := make(chan struct{})
+	go func() {
+		defer close(backupDone)
+		st.StartBackupLoop(autoCtx, pc.backupInterval, cfg.BackupDir, cfg.BackupKeep, logger)
 	}()
 
 	srv := &http.Server{
@@ -389,6 +450,7 @@ func main() {
 	}
 	autoCancel()
 	<-autoDone
+	<-backupDone
 	logger.Info("flushing batch writer and closing database")
 	// defer st.Close() flushes remaining queued writes before exiting.
 }

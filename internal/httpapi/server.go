@@ -38,6 +38,10 @@ type Server struct {
 	debugSecret    string
 	devProxyURL    string
 	webHandler     http.Handler
+	adminCIDRs     *CIDRAllowlist
+	backupDir      string
+	backupKeep     int
+	disableCSRF    bool
 	gladiMu        sync.RWMutex
 	gladiEnabled   bool
 	gladiExamID    int64
@@ -51,6 +55,10 @@ type ServerOptions struct {
 	MediaDir       string
 	DebugSecret    string
 	DevProxyURL    string
+	AdminCIDRs     *CIDRAllowlist
+	BackupDir      string
+	BackupKeep     int
+	DisableCSRF    bool
 	GladiEnabled   bool
 	GladiExamID    int64
 	GladiGreenSec  float64
@@ -86,6 +94,18 @@ func NewServer(st *store.Store, authSvc *auth.Service, examSvc *exam.Service, op
 		logger.Error("init web handler failed, falling back to embedded dist", "err", err)
 		wh, _ = web.NewHandler(nil, "")
 	}
+	adminCIDRs := opts.AdminCIDRs
+	if adminCIDRs == nil {
+		adminCIDRs, _ = ParseAdminCIDRs("")
+	}
+	backupDir := opts.BackupDir
+	if backupDir == "" {
+		backupDir = store.DefaultBackupDir
+	}
+	backupKeep := opts.BackupKeep
+	if backupKeep <= 0 {
+		backupKeep = store.DefaultBackupKeep
+	}
 	s := &Server{
 		authSvc:        authSvc,
 		examSvc:        examSvc,
@@ -96,6 +116,10 @@ func NewServer(st *store.Store, authSvc *auth.Service, examSvc *exam.Service, op
 		debugSecret:    opts.DebugSecret,
 		devProxyURL:    opts.DevProxyURL,
 		webHandler:     wh,
+		adminCIDRs:     adminCIDRs,
+		backupDir:      backupDir,
+		backupKeep:     backupKeep,
+		disableCSRF:    opts.DisableCSRF,
 		gladiEnabled:   opts.GladiEnabled,
 		gladiExamID:    opts.GladiExamID,
 		gladiGreenSec:  greenSec,
@@ -112,7 +136,7 @@ func (s *Server) Metrics() *metrics.Registry {
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.withLogging(withGzip(s.mux))
+	return s.withLogging(withGzip(s.withCSRFProtection(s.mux)))
 }
 
 func (s *Server) registerRoutes() {
@@ -125,10 +149,12 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/sessions/{id}/ready", s.instrument("ready", s.requireStudent(http.HandlerFunc(s.handleReady))))
 	s.mux.Handle("POST /api/sessions/{id}/heartbeat", s.instrument("heartbeat", s.requireStudent(http.HandlerFunc(s.handleHeartbeat))))
 	s.mux.Handle("POST /api/sessions/{id}/submit", s.instrument("submit", s.requireStudent(http.HandlerFunc(s.handleSubmitExam))))
-	s.mux.Handle("POST /api/proktor/users/{id}/release", s.instrument("proktor_release", s.requireProktor(http.HandlerFunc(s.handleProktorRelease))))
-	s.mux.Handle("POST /api/proktor/exams/{id}/token", s.instrument("proktor_exam_token", s.requireProktor(http.HandlerFunc(s.handleProktorExamToken))))
-	s.mux.Handle("GET /setup", s.instrument("setup_page", http.HandlerFunc(s.handleSetupPage)))
-	s.mux.Handle("POST /api/setup", s.instrument("setup_create", http.HandlerFunc(s.handleSetupCreateAdmin)))
+	s.mux.Handle("POST /api/proktor/users/{id}/release", s.instrument("proktor_release", s.requireAdminCIDR(s.requireProktor(http.HandlerFunc(s.handleProktorRelease)))))
+	s.mux.Handle("POST /api/proktor/exams/{id}/token", s.instrument("proktor_exam_token", s.requireAdminCIDR(s.requireProktor(http.HandlerFunc(s.handleProktorExamToken)))))
+	s.mux.Handle("POST /api/admin/backup", s.instrument("admin_backup", s.requireAdminCIDR(s.requireAdmin(http.HandlerFunc(s.handleAdminBackup)))))
+	s.mux.Handle("GET /api/admin/backups", s.instrument("admin_backups", s.requireAdminCIDR(s.requireAdmin(http.HandlerFunc(s.handleAdminListBackups)))))
+	s.mux.Handle("GET /setup", s.instrument("setup_page", s.requireAdminCIDR(http.HandlerFunc(s.handleSetupPage))))
+	s.mux.Handle("POST /api/setup", s.instrument("setup_create", s.requireAdminCIDR(http.HandlerFunc(s.handleSetupCreateAdmin))))
 	s.registerGladiRoutes()
 
 	if s.mediaDir != "" {
@@ -144,8 +170,8 @@ func (s *Server) registerRoutes() {
 		s.mux.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "endpoint not found")
 		}))
-		s.mux.Handle("/panel", s.webHandler)
-		s.mux.Handle("/panel/", s.webHandler)
+		s.mux.Handle("/panel", s.requireAdminCIDR(s.webHandler))
+		s.mux.Handle("/panel/", s.requireAdminCIDR(s.webHandler))
 		s.mux.Handle("/", s.webHandler)
 	}
 }
@@ -293,7 +319,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    res.RawToken,
 		Path:     "/",
 		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
+		SameSite: http.SameSiteStrictMode,
 	})
 
 	payload := map[string]any{
@@ -503,6 +529,37 @@ func (s *Server) requireStudent(next http.Handler) http.Handler {
 	return s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user := userFromContext(r.Context())
 		if user == nil || user.Role != "murid" {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
+}
+
+func (s *Server) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
+	res, err := s.store.BackupNow(r.Context(), s.backupDir, s.backupKeep)
+	if err != nil {
+		s.logger.Error("admin backup failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "gagal membuat backup database")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAdminListBackups(w http.ResponseWriter, r *http.Request) {
+	list, err := store.ListBackups(s.backupDir)
+	if err != nil {
+		s.logger.Error("list backups failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "gagal membaca daftar backup")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"backups": list})
+}
+
+func (s *Server) requireAdmin(next http.Handler) http.Handler {
+	return s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user := userFromContext(r.Context())
+		if user == nil || user.Role != "admin" {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
