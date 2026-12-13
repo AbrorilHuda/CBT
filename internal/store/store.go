@@ -29,6 +29,7 @@ var (
 	ErrSessionNotReady = errors.New("session not ready: call /ready first")
 	ErrExamNotOpen     = errors.New("exam is outside its allowed time window")
 	ErrAnswerTooLong   = errors.New("answer exceeds maximum allowed length")
+	ErrInvalidSeq      = errors.New("answer seq must be >= 1")
 	ErrSetupCompleted  = errors.New("initial admin already exists")
 )
 
@@ -332,7 +333,7 @@ func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
 
 func (s *Store) ListExams(ctx context.Context) ([]Exam, error) {
 	rows, err := s.readDB.QueryContext(ctx,
-		`SELECT id, judul, durasi_menit, mulai, selesai, token, token_active, settings_json FROM exams ORDER BY id ASC`,
+		`SELECT id, judul, durasi_menit, mulai, selesai, token, token_active, aturan, settings_json FROM exams ORDER BY id ASC`,
 	)
 	if err != nil {
 		return nil, err
@@ -343,7 +344,7 @@ func (s *Store) ListExams(ctx context.Context) ([]Exam, error) {
 	for rows.Next() {
 		var e Exam
 		var tokActive int
-		if err := rows.Scan(&e.ID, &e.Judul, &e.DurasiMenit, &e.Mulai, &e.Selesai, &e.Token, &tokActive, &e.SettingsJSON); err != nil {
+		if err := rows.Scan(&e.ID, &e.Judul, &e.DurasiMenit, &e.Mulai, &e.Selesai, &e.Token, &tokActive, &e.Aturan, &e.SettingsJSON); err != nil {
 			return nil, err
 		}
 		e.TokenActive = tokActive != 0
@@ -356,8 +357,8 @@ func (s *Store) GetExamByID(ctx context.Context, id int64) (*Exam, error) {
 	var e Exam
 	var tokActive int
 	err := s.readDB.QueryRowContext(ctx,
-		`SELECT id, judul, durasi_menit, mulai, selesai, token, token_active, settings_json FROM exams WHERE id = ?`, id,
-	).Scan(&e.ID, &e.Judul, &e.DurasiMenit, &e.Mulai, &e.Selesai, &e.Token, &tokActive, &e.SettingsJSON)
+		`SELECT id, judul, durasi_menit, mulai, selesai, token, token_active, aturan, settings_json FROM exams WHERE id = ?`, id,
+	).Scan(&e.ID, &e.Judul, &e.DurasiMenit, &e.Mulai, &e.Selesai, &e.Token, &tokActive, &e.Aturan, &e.SettingsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -392,8 +393,8 @@ func (s *Store) ListQuestionsByExam(ctx context.Context, examID int64) ([]Questi
 func (s *Store) GetAuthSessionByHash(ctx context.Context, tokenHash string) (*AuthSession, error) {
 	var a AuthSession
 	err := s.readDB.QueryRowContext(ctx,
-		`SELECT token_hash, user_id, device_id, perangkat, created_at, last_seen FROM auth_sessions WHERE token_hash = ?`, tokenHash,
-	).Scan(&a.TokenHash, &a.UserID, &a.DeviceID, &a.Perangkat, &a.CreatedAt, &a.LastSeen)
+		`SELECT token_hash, user_id, exam_id, device_id, perangkat, created_at, last_seen, revoked_reason FROM auth_sessions WHERE token_hash = ?`, tokenHash,
+	).Scan(&a.TokenHash, &a.UserID, &a.ExamID, &a.DeviceID, &a.Perangkat, &a.CreatedAt, &a.LastSeen, &a.RevokedReason)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -516,7 +517,7 @@ func (s *Store) GetExamSessionByID(ctx context.Context, sessionID int64) (*ExamS
 
 func (s *Store) ListAnswersBySession(ctx context.Context, sessionID int64) ([]Answer, error) {
 	rows, err := s.readDB.QueryContext(ctx,
-		`SELECT session_id, question_id, jawaban, updated_at, nilai_manual, catatan_koreksi, koreksi_status
+		`SELECT session_id, question_id, jawaban, seq, updated_at, nilai_manual, catatan_koreksi, koreksi_status
 		 FROM answers WHERE session_id = ? ORDER BY question_id ASC`, sessionID,
 	)
 	if err != nil {
@@ -527,7 +528,7 @@ func (s *Store) ListAnswersBySession(ctx context.Context, sessionID int64) ([]An
 	var answers []Answer
 	for rows.Next() {
 		var a Answer
-		if err := rows.Scan(&a.SessionID, &a.QuestionID, &a.Jawaban, &a.UpdatedAt, &a.NilaiManual, &a.CatatanKoreksi, &a.KoreksiStatus); err != nil {
+		if err := rows.Scan(&a.SessionID, &a.QuestionID, &a.Jawaban, &a.Seq, &a.UpdatedAt, &a.NilaiManual, &a.CatatanKoreksi, &a.KoreksiStatus); err != nil {
 			return nil, err
 		}
 		answers = append(answers, a)
@@ -572,12 +573,12 @@ func (s *Store) ListExpiredRunningSessions(ctx context.Context, cutoffUnix int64
 
 func (s *Store) ReplaceAuthSession(ctx context.Context, sess AuthSession) error {
 	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`DELETE FROM auth_sessions WHERE user_id = ?`, sess.UserID); err != nil {
+		if _, err := tx.Exec(`UPDATE auth_sessions SET revoked_reason = 'replaced' WHERE user_id = ? AND revoked_reason = ''`, sess.UserID); err != nil {
 			return err
 		}
 		_, err := tx.Exec(
-			`INSERT INTO auth_sessions (token_hash, user_id, device_id, perangkat, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?)`,
-			sess.TokenHash, sess.UserID, sess.DeviceID, sess.Perangkat, sess.CreatedAt, sess.LastSeen,
+			`INSERT INTO auth_sessions (token_hash, user_id, exam_id, device_id, perangkat, created_at, last_seen, revoked_reason) VALUES (?, ?, ?, ?, ?, ?, ?, '')`,
+			sess.TokenHash, sess.UserID, sess.ExamID, sess.DeviceID, sess.Perangkat, sess.CreatedAt, sess.LastSeen,
 		)
 		return err
 	})
@@ -588,16 +589,16 @@ func (s *Store) ReplaceAuthSession(ctx context.Context, sess AuthSession) error 
 }
 
 // ReplaceAuthSessionWithPolicy enforces single-device takeover protection for students:
-//   - Same device_id: immediately replaces old session (refresh / new tab).
+//   - Same device_id: immediately replaces old session (marks old session revoked_reason='replaced').
 //   - Different device_id: checks effective last_seen (combining DB and in-memory heartbeat map);
 //     if active within activeWindowSec, returns ErrNeedsRelease.
-//   - Different device_id and quiet > activeWindowSec: allows takeover and replaces old session.
+//   - Different device_id and quiet > activeWindowSec: allows takeover and marks old session revoked_reason='replaced'.
 func (s *Store) ReplaceAuthSessionWithPolicy(ctx context.Context, sess AuthSession, activeWindowSec int64) error {
 	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
 		var existingToken, existingDevice string
 		var existingLastSeen int64
 		err := tx.QueryRow(
-			`SELECT token_hash, device_id, last_seen FROM auth_sessions WHERE user_id = ? ORDER BY last_seen DESC LIMIT 1`,
+			`SELECT token_hash, device_id, last_seen FROM auth_sessions WHERE user_id = ? AND revoked_reason = '' ORDER BY last_seen DESC LIMIT 1`,
 			sess.UserID,
 		).Scan(&existingToken, &existingDevice, &existingLastSeen)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -611,12 +612,12 @@ func (s *Store) ReplaceAuthSessionWithPolicy(ctx context.Context, sess AuthSessi
 			}
 		}
 
-		if _, err := tx.Exec(`DELETE FROM auth_sessions WHERE user_id = ?`, sess.UserID); err != nil {
+		if _, err := tx.Exec(`UPDATE auth_sessions SET revoked_reason = 'replaced' WHERE user_id = ? AND revoked_reason = ''`, sess.UserID); err != nil {
 			return err
 		}
 		_, err = tx.Exec(
-			`INSERT INTO auth_sessions (token_hash, user_id, device_id, perangkat, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?)`,
-			sess.TokenHash, sess.UserID, sess.DeviceID, sess.Perangkat, sess.CreatedAt, sess.LastSeen,
+			`INSERT INTO auth_sessions (token_hash, user_id, exam_id, device_id, perangkat, created_at, last_seen, revoked_reason) VALUES (?, ?, ?, ?, ?, ?, ?, '')`,
+			sess.TokenHash, sess.UserID, sess.ExamID, sess.DeviceID, sess.Perangkat, sess.CreatedAt, sess.LastSeen,
 		)
 		return err
 	})
@@ -627,19 +628,30 @@ func (s *Store) ReplaceAuthSessionWithPolicy(ctx context.Context, sess AuthSessi
 }
 
 func (s *Store) ReleaseUserAuthSession(ctx context.Context, userID int64) (int64, error) {
-	var deleted int64
+	var updated int64
 	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
-		res, err := tx.Exec(`DELETE FROM auth_sessions WHERE user_id = ?`, userID)
+		res, err := tx.Exec(`UPDATE auth_sessions SET revoked_reason = 'released' WHERE user_id = ? AND revoked_reason = ''`, userID)
 		if err != nil {
 			return err
 		}
-		deleted, _ = res.RowsAffected()
+		updated, _ = res.RowsAffected()
 		return nil
 	})
 	if err == nil && s.lastSeen != nil {
 		s.lastSeen.DeleteUser(userID)
 	}
-	return deleted, err
+	return updated, err
+}
+
+func (s *Store) LogoutAuthSession(ctx context.Context, tokenHash string, userID int64) error {
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE auth_sessions SET revoked_reason = 'logout' WHERE token_hash = ? AND revoked_reason = ''`, tokenHash)
+		return err
+	})
+	if err == nil && s.lastSeen != nil {
+		s.lastSeen.DeleteUser(userID)
+	}
+	return err
 }
 
 func (s *Store) SetExamTokenActive(ctx context.Context, examID int64, active bool, newToken string) error {
@@ -809,17 +821,73 @@ func (s *Store) DeleteStaleWaitingSessions(ctx context.Context, cutoffUnix int64
 type AnswerInput struct {
 	QuestionID int64  `json:"question_id"`
 	Jawaban    string `json:"jawaban"`
+	Seq        int64  `json:"seq"`
 }
 
-// UpsertAnswers validates session ownership, status, deadline (+ toleranceSec), and maxAnswerLen,
-// then upserts all answers inside the single writer batch transaction.
-func (s *Store) UpsertAnswers(ctx context.Context, sessionID, userID int64, items []AnswerInput, nowUnix, toleranceSec int64, maxAnswerLen int) (saved int, remaining int64, err error) {
-	if maxAnswerLen > 0 {
-		for _, item := range items {
-			if utf8.RuneCountInString(item.Jawaban) > maxAnswerLen {
-				return 0, 0, ErrAnswerTooLong
-			}
+type AnswerApplyResult struct {
+	QuestionID int64 `json:"question_id"`
+	Applied    bool  `json:"applied"`
+	Seq        int64 `json:"seq"`
+}
+
+func validateAnswerInputs(items []AnswerInput, maxAnswerLen int) error {
+	for _, item := range items {
+		if item.Seq < 1 {
+			return ErrInvalidSeq
 		}
+		if maxAnswerLen > 0 && utf8.RuneCountInString(item.Jawaban) > maxAnswerLen {
+			return ErrAnswerTooLong
+		}
+	}
+	return nil
+}
+
+// applyAnswersTx upserts each answer only when item.Seq > stored seq (or no row yet).
+// Equal or stale seq values are ignored without error and return applied=false with stored seq.
+func applyAnswersTx(tx *sql.Tx, sessionID int64, items []AnswerInput, nowUnix int64) ([]AnswerApplyResult, int, error) {
+	results := make([]AnswerApplyResult, 0, len(items))
+	appliedCount := 0
+	for _, item := range items {
+		var curSeq int64
+		qErr := tx.QueryRow(
+			`SELECT seq FROM answers WHERE session_id = ? AND question_id = ?`,
+			sessionID, item.QuestionID,
+		).Scan(&curSeq)
+		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			return nil, 0, qErr
+		}
+		if errors.Is(qErr, sql.ErrNoRows) {
+			if _, execErr := tx.Exec(
+				`INSERT INTO answers (session_id, question_id, jawaban, seq, updated_at) VALUES (?, ?, ?, ?, ?)`,
+				sessionID, item.QuestionID, item.Jawaban, item.Seq, nowUnix,
+			); execErr != nil {
+				return nil, 0, execErr
+			}
+			appliedCount++
+			results = append(results, AnswerApplyResult{QuestionID: item.QuestionID, Applied: true, Seq: item.Seq})
+			continue
+		}
+		if item.Seq > curSeq {
+			if _, execErr := tx.Exec(
+				`UPDATE answers SET jawaban = ?, seq = ?, updated_at = ? WHERE session_id = ? AND question_id = ?`,
+				item.Jawaban, item.Seq, nowUnix, sessionID, item.QuestionID,
+			); execErr != nil {
+				return nil, 0, execErr
+			}
+			appliedCount++
+			results = append(results, AnswerApplyResult{QuestionID: item.QuestionID, Applied: true, Seq: item.Seq})
+		} else {
+			results = append(results, AnswerApplyResult{QuestionID: item.QuestionID, Applied: false, Seq: curSeq})
+		}
+	}
+	return results, appliedCount, nil
+}
+
+// UpsertAnswers validates session ownership, status, deadline (+ toleranceSec), seq >= 1, and maxAnswerLen,
+// then applies answers monotonically by seq inside the single writer batch transaction.
+func (s *Store) UpsertAnswers(ctx context.Context, sessionID, userID int64, items []AnswerInput, nowUnix, toleranceSec int64, maxAnswerLen int) (results []AnswerApplyResult, saved int, remaining int64, err error) {
+	if err := validateAnswerInputs(items, maxAnswerLen); err != nil {
+		return nil, 0, 0, err
 	}
 	err = s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
 		var ownerID int64
@@ -845,18 +913,10 @@ func (s *Store) UpsertAnswers(ctx context.Context, sessionID, userID int64, item
 		}
 		deadlineAt := deadline.Int64
 
-		for _, item := range items {
-			if _, execErr := tx.Exec(
-				`INSERT INTO answers (session_id, question_id, jawaban, updated_at)
-				 VALUES (?, ?, ?, ?)
-				 ON CONFLICT(session_id, question_id) DO UPDATE SET
-				     jawaban = excluded.jawaban,
-				     updated_at = excluded.updated_at`,
-				sessionID, item.QuestionID, item.Jawaban, nowUnix,
-			); execErr != nil {
-				return execErr
-			}
-			saved++
+		var applyErr error
+		results, saved, applyErr = applyAnswersTx(tx, sessionID, items, nowUnix)
+		if applyErr != nil {
+			return applyErr
 		}
 
 		remaining = deadlineAt - nowUnix
@@ -865,19 +925,25 @@ func (s *Store) UpsertAnswers(ctx context.Context, sessionID, userID int64, item
 		}
 		return nil
 	})
-	return saved, remaining, err
+	return results, saved, remaining, err
 }
 
-// SubmitSession idempotently grades multiple-choice answers and marks the session as 'selesai'.
-// If checkOwner is true, verifies the session belongs to userID.
-func (s *Store) SubmitSession(ctx context.Context, sessionID, userID int64, checkOwner bool) (skor float64, status string, err error) {
+// SubmitSession idempotently saves any optional final answers (using the same seq rules) and
+// grades auto-gradable answers inside ONE atomic transaction before closing the session.
+func (s *Store) SubmitSession(ctx context.Context, sessionID, userID int64, checkOwner bool, finalAnswers []AnswerInput, nowUnix, toleranceSec int64, maxAnswerLen int) (skor float64, status string, results []AnswerApplyResult, err error) {
+	if len(finalAnswers) > 0 {
+		if err := validateAnswerInputs(finalAnswers, maxAnswerLen); err != nil {
+			return 0, "", nil, err
+		}
+	}
 	err = s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
 		var ownerID, examID int64
 		var curStatus string
 		var curSkor sql.NullFloat64
+		var deadline sql.NullInt64
 		qErr := tx.QueryRow(
-			`SELECT user_id, exam_id, status, skor FROM exam_sessions WHERE id = ?`, sessionID,
-		).Scan(&ownerID, &examID, &curStatus, &curSkor)
+			`SELECT user_id, exam_id, status, skor, deadline_at FROM exam_sessions WHERE id = ?`, sessionID,
+		).Scan(&ownerID, &examID, &curStatus, &curSkor, &deadline)
 		if errors.Is(qErr, sql.ErrNoRows) {
 			return OpError{Err: ErrNotFound}
 		}
@@ -896,6 +962,16 @@ func (s *Store) SubmitSession(ctx context.Context, sessionID, userID int64, chec
 				skor = curSkor.Float64
 			}
 			return nil
+		}
+
+		if len(finalAnswers) > 0 {
+			if !deadline.Valid || nowUnix <= deadline.Int64+toleranceSec {
+				var applyErr error
+				results, _, applyErr = applyAnswersTx(tx, sessionID, finalAnswers, nowUnix)
+				if applyErr != nil {
+					return applyErr
+				}
+			}
 		}
 
 		// Auto-grade only auto-gradable question types (pilihan_ganda / legacy pg).
@@ -943,5 +1019,5 @@ func (s *Store) SubmitSession(ctx context.Context, sessionID, userID int64, chec
 		status = nextStatus
 		return nil
 	})
-	return skor, status, err
+	return skor, status, results, err
 }

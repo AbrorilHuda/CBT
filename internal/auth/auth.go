@@ -28,6 +28,8 @@ var (
 	ErrUnauthorized       = errors.New("unauthorized")
 	ErrForbidden          = errors.New("forbidden")
 	ErrNeedsRelease       = errors.New("needs_release")
+	ErrSessionReplaced    = errors.New("session_replaced")
+	ErrSessionReleased    = errors.New("session_released")
 	ErrRateLimited        = errors.New("rate_limited")
 )
 
@@ -117,7 +119,8 @@ func CheckPassword(hash, password string) bool {
 type LoginResult struct {
 	User     *store.User
 	RawToken string
-	ExamID   int64 // Populated for student login
+	ExamID   int64       // Populated for student login
+	Exam     *store.Exam // Populated for student login (instruction screen metadata)
 }
 
 // LoginStudent authenticates a student using NIS, per-student PIN (HMAC-SHA256 constant-time),
@@ -179,6 +182,7 @@ func (s *Service) LoginStudent(ctx context.Context, nis, pin, examToken, deviceI
 	sess := store.AuthSession{
 		TokenHash: tokenHash,
 		UserID:    user.ID,
+		ExamID:    matchedExam.ID,
 		DeviceID:  truncateStr(deviceID, 128),
 		Perangkat: truncateStr(userAgent, 200),
 		CreatedAt: nowUnix,
@@ -195,6 +199,7 @@ func (s *Service) LoginStudent(ctx context.Context, nis, pin, examToken, deviceI
 		User:     user,
 		RawToken: rawToken,
 		ExamID:   matchedExam.ID,
+		Exam:     matchedExam,
 	}, nil
 }
 
@@ -243,27 +248,42 @@ func (s *Service) LoginAdmin(ctx context.Context, nis, password, deviceID, userA
 	}, nil
 }
 
-// Authenticate validates an opaque session token and returns the associated user and token hash.
-func (s *Service) Authenticate(ctx context.Context, rawToken string) (*store.User, string, error) {
+// Authenticate validates an opaque session token and returns the associated user and auth session.
+// Returns ErrSessionReplaced or ErrSessionReleased when the cookie belongs to a revoked session.
+func (s *Service) Authenticate(ctx context.Context, rawToken string) (*store.User, *store.AuthSession, error) {
 	if rawToken == "" {
-		return nil, "", ErrUnauthorized
+		return nil, nil, ErrUnauthorized
 	}
 	tokenHash := HashToken(rawToken)
 	authSess, err := s.store.GetAuthSessionByHash(ctx, tokenHash)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, "", ErrUnauthorized
+			return nil, nil, ErrUnauthorized
 		}
-		return nil, "", err
+		return nil, nil, err
+	}
+	switch authSess.RevokedReason {
+	case "":
+		// Active session
+	case "replaced":
+		return nil, nil, ErrSessionReplaced
+	case "released":
+		return nil, nil, ErrSessionReleased
+	default:
+		return nil, nil, ErrUnauthorized
 	}
 	user, err := s.store.GetUserByID(ctx, authSess.UserID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, "", ErrUnauthorized
+			return nil, nil, ErrUnauthorized
 		}
-		return nil, "", err
+		return nil, nil, err
 	}
-	return user, tokenHash, nil
+	return user, authSess, nil
+}
+
+func (s *Service) Logout(ctx context.Context, tokenHash string, userID int64) error {
+	return s.store.LogoutAuthSession(ctx, tokenHash, userID)
 }
 
 func (s *Service) ReleaseStudentSession(ctx context.Context, userID int64) (int64, error) {

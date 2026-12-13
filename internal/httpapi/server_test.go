@@ -423,7 +423,7 @@ func TestAnswersHeartbeatSubmitAndCrossStudentIsolation(t *testing.T) {
 	sid := startResp.SessionID
 
 	// Saving answers before /ready MUST be rejected (409 session_not_ready)
-	ansPayload := `{"answers":[{"question_id":1,"jawaban":"A"}]}`
+	ansPayload := `{"answers":[{"question_id":1,"jawaban":"A","seq":1}]}`
 	reqPreReady := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(ansPayload))
 	reqPreReady.AddCookie(cookie1)
 	recPreReady := httptest.NewRecorder()
@@ -464,10 +464,10 @@ func TestAnswersHeartbeatSubmitAndCrossStudentIsolation(t *testing.T) {
 	// Student 1 saves 6 correct answers ('A') and 2 wrong answers ('B')
 	var items []store.AnswerInput
 	for i := int64(1); i <= 6; i++ {
-		items = append(items, store.AnswerInput{QuestionID: i, Jawaban: "A"})
+		items = append(items, store.AnswerInput{QuestionID: i, Jawaban: "A", Seq: 1})
 	}
 	for i := int64(7); i <= 8; i++ {
-		items = append(items, store.AnswerInput{QuestionID: i, Jawaban: "B"})
+		items = append(items, store.AnswerInput{QuestionID: i, Jawaban: "B", Seq: 1})
 	}
 	saveBody, _ := json.Marshal(map[string]any{"answers": items})
 	reqSave := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", bytes.NewReader(saveBody))
@@ -563,7 +563,7 @@ func TestDeadlineEnforcementAndAutoSubmit(t *testing.T) {
 
 	// Within 5-second tolerance (deadline + 5s) -> still accepted
 	curTime = baseTime.Add(3605 * time.Second)
-	reqTol := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(`{"answers":[{"question_id":1,"jawaban":"A"},{"question_id":2,"jawaban":"A"}]}`))
+	reqTol := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(`{"answers":[{"question_id":1,"jawaban":"A","seq":1},{"question_id":2,"jawaban":"A","seq":1}]}`))
 	reqTol.AddCookie(cookie)
 	recTol := httptest.NewRecorder()
 	env.handler.ServeHTTP(recTol, reqTol)
@@ -573,7 +573,7 @@ func TestDeadlineEnforcementAndAutoSubmit(t *testing.T) {
 
 	// Past 5-second tolerance (deadline + 6s) -> rejected with 409
 	curTime = baseTime.Add(3606 * time.Second)
-	reqLate := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(`{"answers":[{"question_id":3,"jawaban":"A"}]}`))
+	reqLate := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(`{"answers":[{"question_id":3,"jawaban":"A","seq":1}]}`))
 	reqLate.AddCookie(cookie)
 	recLate := httptest.NewRecorder()
 	env.handler.ServeHTTP(recLate, reqLate)
@@ -1052,7 +1052,7 @@ func TestMixedQuestionTypesEssayAndNoKunciLeak(t *testing.T) {
 
 	// 2. Essay exceeding max_length (51 runes) is rejected with 400 answer_too_long
 	tooLong, _ := json.Marshal(map[string]any{
-		"answers": []store.AnswerInput{{QuestionID: e1ID, Jawaban: strings.Repeat("a", 51)}},
+		"answers": []store.AnswerInput{{QuestionID: e1ID, Jawaban: strings.Repeat("a", 51), Seq: 1}},
 	})
 	recLong := httptest.NewRecorder()
 	reqLong := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", bytes.NewReader(tooLong))
@@ -1065,12 +1065,12 @@ func TestMixedQuestionTypesEssayAndNoKunciLeak(t *testing.T) {
 	// 3. Save 3 correct PG (3*10=30), 1 wrong PG, and 2 valid essay answers
 	saveBody, _ := json.Marshal(map[string]any{
 		"answers": []store.AnswerInput{
-			{QuestionID: 1, Jawaban: "A"},
-			{QuestionID: 2, Jawaban: "A"},
-			{QuestionID: 3, Jawaban: "A"},
-			{QuestionID: 4, Jawaban: "B"},
-			{QuestionID: e1ID, Jawaban: "Proses tumbuhan membuat makanan"},
-			{QuestionID: e2ID, Jawaban: "Air, angin, surya"},
+			{QuestionID: 1, Jawaban: "A", Seq: 1},
+			{QuestionID: 2, Jawaban: "A", Seq: 1},
+			{QuestionID: 3, Jawaban: "A", Seq: 1},
+			{QuestionID: 4, Jawaban: "B", Seq: 1},
+			{QuestionID: e1ID, Jawaban: "Proses tumbuhan membuat makanan", Seq: 1},
+			{QuestionID: e2ID, Jawaban: "Air, angin, surya", Seq: 1},
 		},
 	})
 	recSave := httptest.NewRecorder()
@@ -1251,5 +1251,94 @@ func TestSecurityCIDRCSRFAndAdminBackup(t *testing.T) {
 	env.rawHandler.ServeHTTP(recList, reqList)
 	if recList.Code != http.StatusOK || !strings.Contains(recList.Body.String(), bRes.Filename) {
 		t.Fatalf("expected backup %q in list, got %d %s", bRes.Filename, recList.Code, recList.Body.String())
+	}
+}
+
+func TestSeqOutOfOrderAtomicSubmitAndRevokedSessionCodes(t *testing.T) {
+	env := setupTestEnv(t)
+	cookie := env.loginStudent(t, "NIS0001", env.token)
+
+	// Start + ready
+	recS := httptest.NewRecorder()
+	reqS := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqS.AddCookie(cookie)
+	env.handler.ServeHTTP(recS, reqS)
+	recR := httptest.NewRecorder()
+	reqR := httptest.NewRequest(http.MethodPost, "/api/sessions/1/ready", nil)
+	reqR.AddCookie(cookie)
+	env.handler.ServeHTTP(recR, reqR)
+
+	// 1. Out-of-order seq: seq=3 arrives first ('A'), then stale seq=2 ('B') and duplicate seq=3 ('C') arrive -> both ignored (applied=false)
+	putAns := func(payload string) exam.SaveAnswersResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(payload))
+		req.AddCookie(cookie)
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT answers failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var out exam.SaveAnswersResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+
+	r1 := putAns(`{"answers":[{"question_id":1,"jawaban":"A","seq":3}]}`)
+	if len(r1.Results) != 1 || !r1.Results[0].Applied || r1.Results[0].Seq != 3 {
+		t.Fatalf("expected seq=3 applied, got %+v", r1)
+	}
+	r2 := putAns(`{"answers":[{"question_id":1,"jawaban":"B","seq":2},{"question_id":1,"jawaban":"C","seq":3}]}`)
+	if len(r2.Results) != 2 || r2.Results[0].Applied || r2.Results[0].Seq != 3 || r2.Results[1].Applied || r2.Results[1].Seq != 3 {
+		t.Fatalf("expected stale/duplicate seq ignored with stored seq=3, got %+v", r2)
+	}
+
+	// seq < 1 rejected with 400 invalid_seq
+	recBadSeq := httptest.NewRecorder()
+	reqBadSeq := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(`{"answers":[{"question_id":2,"jawaban":"A","seq":0}]}`))
+	reqBadSeq.AddCookie(cookie)
+	env.handler.ServeHTTP(recBadSeq, reqBadSeq)
+	if recBadSeq.Code != http.StatusBadRequest || !strings.Contains(recBadSeq.Body.String(), `"invalid_seq"`) {
+		t.Fatalf("expected 400 invalid_seq for seq=0, got %d %s", recBadSeq.Code, recBadSeq.Body.String())
+	}
+
+	// 2. Atomic submit with final answers (question 2 seq=1 'A' + stale question 1 seq=1 'B' ignored) -> score = 20 (q1='A', q2='A')
+	recSub := httptest.NewRecorder()
+	reqSub := httptest.NewRequest(http.MethodPost, "/api/sessions/1/submit", strings.NewReader(`{"answers":[{"question_id":2,"jawaban":"A","seq":1},{"question_id":1,"jawaban":"B","seq":1}]}`))
+	reqSub.AddCookie(cookie)
+	env.handler.ServeHTTP(recSub, reqSub)
+	if recSub.Code != http.StatusOK {
+		t.Fatalf("atomic submit failed: %d %s", recSub.Code, recSub.Body.String())
+	}
+	var subOut exam.SubmitResponse
+	_ = json.Unmarshal(recSub.Body.Bytes(), &subOut)
+	if subOut.Skor != 20 || len(subOut.Results) != 2 || !subOut.Results[0].Applied || subOut.Results[1].Applied {
+		t.Fatalf("unexpected atomic submit result: %+v", subOut)
+	}
+
+	// 3. Revoked session codes: login again with same device_id -> old cookie receives 401 session_replaced
+	cookieNew := env.loginStudent(t, "NIS0001", env.token)
+	recRepl := httptest.NewRecorder()
+	reqRepl := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqRepl.AddCookie(cookie)
+	env.handler.ServeHTTP(recRepl, reqRepl)
+	if recRepl.Code != http.StatusUnauthorized || !strings.Contains(recRepl.Body.String(), `"session_replaced"`) {
+		t.Fatalf("expected 401 session_replaced on old cookie, got %d %s", recRepl.Code, recRepl.Body.String())
+	}
+
+	// 4. Proktor releases user -> cookieNew receives 401 session_released
+	adminCookie := env.loginAdmin(t)
+	recRel := httptest.NewRecorder()
+	reqRel := httptest.NewRequest(http.MethodPost, "/api/proktor/users/2/release", nil)
+	reqRel.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recRel, reqRel)
+	if recRel.Code != http.StatusOK {
+		t.Fatalf("proktor release failed: %d", recRel.Code)
+	}
+	recRelErr := httptest.NewRecorder()
+	reqRelErr := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqRelErr.AddCookie(cookieNew)
+	env.handler.ServeHTTP(recRelErr, reqRelErr)
+	if recRelErr.Code != http.StatusUnauthorized || !strings.Contains(recRelErr.Body.String(), `"session_released"`) {
+		t.Fatalf("expected 401 session_released after proktor release, got %d %s", recRelErr.Code, recRelErr.Body.String())
 	}
 }

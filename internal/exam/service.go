@@ -25,6 +25,7 @@ var (
 	ErrSessionNotReady = errors.New("session not ready: call /ready first")
 	ErrExamNotOpen     = errors.New("exam is outside its allowed time window")
 	ErrAnswerTooLong   = errors.New("answer exceeds maximum allowed length")
+	ErrInvalidSeq      = errors.New("answer seq must be >= 1")
 )
 
 // StudentQuestion is the student-facing projection of a question.
@@ -73,6 +74,7 @@ func toStudentQuestion(q store.Question, maxEssayLen int) StudentQuestion {
 type SavedAnswer struct {
 	QuestionID int64  `json:"question_id"`
 	Jawaban    string `json:"jawaban"`
+	Seq        int64  `json:"seq"`
 }
 
 // StartResponse is returned by POST /api/exams/{id}/start. While status is 'menunggu_siap'
@@ -213,7 +215,7 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 	}
 	savedDTO := make([]SavedAnswer, 0, len(saved))
 	for _, a := range saved {
-		savedDTO = append(savedDTO, SavedAnswer{QuestionID: a.QuestionID, Jawaban: a.Jawaban})
+		savedDTO = append(savedDTO, SavedAnswer{QuestionID: a.QuestionID, Jawaban: a.Jawaban, Seq: a.Seq})
 	}
 
 	return &StartResponse{
@@ -277,6 +279,8 @@ func mapStoreErr(err error) error {
 		return ErrExamNotOpen
 	case errors.Is(err, store.ErrAnswerTooLong):
 		return ErrAnswerTooLong
+	case errors.Is(err, store.ErrInvalidSeq):
+		return ErrInvalidSeq
 	}
 	return err
 }
@@ -336,16 +340,17 @@ func (s *Service) GladiDurasiDetik(ctx context.Context, examID int64) (int64, er
 }
 
 type SaveAnswersResponse struct {
-	Saved            int   `json:"saved"`
-	RemainingSeconds int64 `json:"remaining_seconds"`
+	Saved            int                       `json:"saved"`
+	Results          []store.AnswerApplyResult `json:"results"`
+	RemainingSeconds int64                     `json:"remaining_seconds"`
 }
 
 func (s *Service) SaveAnswers(ctx context.Context, sessionID, userID int64, items []store.AnswerInput) (*SaveAnswersResponse, error) {
-	saved, remaining, err := s.store.UpsertAnswers(ctx, sessionID, userID, items, s.now().Unix(), DeadlineToleranceSeconds, s.maxEssayLen)
+	results, saved, remaining, err := s.store.UpsertAnswers(ctx, sessionID, userID, items, s.now().Unix(), DeadlineToleranceSeconds, s.maxEssayLen)
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
-	return &SaveAnswersResponse{Saved: saved, RemainingSeconds: remaining}, nil
+	return &SaveAnswersResponse{Saved: saved, Results: results, RemainingSeconds: remaining}, nil
 }
 
 type HeartbeatResponse struct {
@@ -384,15 +389,16 @@ func (s *Service) Heartbeat(ctx context.Context, sessionID, userID int64, tokenH
 }
 
 type SubmitResponse struct {
-	SessionID          int64   `json:"session_id"`
-	Status             string  `json:"status"`
-	Skor               float64 `json:"skor"`
-	NeedsManualGrading bool    `json:"needs_manual_grading"`
-	RemainingSeconds   int64   `json:"remaining_seconds"`
+	SessionID          int64                     `json:"session_id"`
+	Status             string                    `json:"status"`
+	Skor               float64                   `json:"skor"`
+	NeedsManualGrading bool                      `json:"needs_manual_grading"`
+	RemainingSeconds   int64                     `json:"remaining_seconds"`
+	Results            []store.AnswerApplyResult `json:"results,omitempty"`
 }
 
-func (s *Service) SubmitExam(ctx context.Context, sessionID, userID int64) (*SubmitResponse, error) {
-	skor, status, err := s.store.SubmitSession(ctx, sessionID, userID, true)
+func (s *Service) SubmitExam(ctx context.Context, sessionID, userID int64, finalAnswers []store.AnswerInput) (*SubmitResponse, error) {
+	skor, status, results, err := s.store.SubmitSession(ctx, sessionID, userID, true, finalAnswers, s.now().Unix(), DeadlineToleranceSeconds, s.maxEssayLen)
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
@@ -402,6 +408,7 @@ func (s *Service) SubmitExam(ctx context.Context, sessionID, userID int64) (*Sub
 		Skor:               skor,
 		NeedsManualGrading: status == store.StatusMenungguKoreksi,
 		RemainingSeconds:   0,
+		Results:            results,
 	}, nil
 }
 
@@ -415,7 +422,7 @@ func (s *Service) AutoSubmitExpired(ctx context.Context) (int, error) {
 	}
 	submitted := 0
 	for _, id := range ids {
-		if _, _, err := s.store.SubmitSession(ctx, id, 0, false); err != nil {
+		if _, _, _, err := s.store.SubmitSession(ctx, id, 0, false, nil, s.now().Unix(), DeadlineToleranceSeconds, s.maxEssayLen); err != nil {
 			if errors.Is(err, store.ErrWriterClosed) {
 				return submitted, err
 			}

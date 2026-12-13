@@ -28,9 +28,9 @@ func TestBackupVacuumIntoRestoreAndRetention(t *testing.T) {
 	// Populate live data while WAL mode is active
 	_, sessionIDs := seedBasicExam(t, st, 3, 5)
 	now := time.Now().Unix()
-	if _, _, err := st.UpsertAnswers(context.Background(), sessionIDs[0], 1, []AnswerInput{
-		{QuestionID: 1, Jawaban: "A"},
-		{QuestionID: 2, Jawaban: "B"},
+	if _, _, _, err := st.UpsertAnswers(context.Background(), sessionIDs[0], 1, []AnswerInput{
+		{QuestionID: 1, Jawaban: "A", Seq: 1},
+		{QuestionID: 2, Jawaban: "B", Seq: 1},
 	}, now, 5, 5000); err != nil {
 		t.Fatalf("upsert answers: %v", err)
 	}

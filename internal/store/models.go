@@ -53,6 +53,7 @@ type Exam struct {
 	Selesai      int64  `json:"selesai"`
 	Token        string `json:"-"`
 	TokenActive  bool   `json:"token_active"`
+	Aturan       string `json:"aturan"`
 	SettingsJSON string `json:"settings_json"`
 }
 
@@ -106,6 +107,7 @@ type Answer struct {
 	SessionID      int64           `json:"session_id"`
 	QuestionID     int64           `json:"question_id"`
 	Jawaban        string          `json:"jawaban"`
+	Seq            int64           `json:"seq"`
 	UpdatedAt      int64           `json:"updated_at"`
 	NilaiManual    sql.NullFloat64 `json:"nilai_manual,omitempty"`
 	CatatanKoreksi string          `json:"catatan_koreksi,omitempty"`
@@ -113,12 +115,14 @@ type Answer struct {
 }
 
 type AuthSession struct {
-	TokenHash string
-	UserID    int64
-	DeviceID  string
-	Perangkat string
-	CreatedAt int64
-	LastSeen  int64
+	TokenHash     string
+	UserID        int64
+	ExamID        int64
+	DeviceID      string
+	Perangkat     string
+	CreatedAt     int64
+	LastSeen      int64
+	RevokedReason string
 }
 
 type GladiReport struct {

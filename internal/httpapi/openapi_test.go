@@ -110,7 +110,7 @@ func TestOpenAPIContractMatchesCoreBehavior(t *testing.T) {
 
 	// 4. answers before ready -> session_not_ready
 	recNotReady := httptest.NewRecorder()
-	reqNotReady := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(`{"answers":[{"question_id":1,"jawaban":"A"}]}`))
+	reqNotReady := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(`{"answers":[{"question_id":1,"jawaban":"A","seq":1}]}`))
 	reqNotReady.AddCookie(cookie)
 	env.handler.ServeHTTP(recNotReady, reqNotReady)
 	assertErrorShape("session_not_ready", recNotReady, http.StatusConflict, "session_not_ready")
@@ -124,10 +124,10 @@ func TestOpenAPIContractMatchesCoreBehavior(t *testing.T) {
 
 	// 6. answers shape
 	recAns := httptest.NewRecorder()
-	reqAns := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", bytes.NewReader([]byte(`{"answers":[{"question_id":1,"jawaban":"A"}]}`)))
+	reqAns := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", bytes.NewReader([]byte(`{"answers":[{"question_id":1,"jawaban":"A","seq":1}]}`)))
 	reqAns.AddCookie(cookie)
 	env.handler.ServeHTTP(recAns, reqAns)
-	assertKeys("answers", recAns.Body.Bytes(), "saved", "remaining_seconds")
+	assertKeys("answers", recAns.Body.Bytes(), "saved", "results", "remaining_seconds")
 
 	// 7. heartbeat shape
 	recHB := httptest.NewRecorder()
@@ -145,7 +145,7 @@ func TestOpenAPIContractMatchesCoreBehavior(t *testing.T) {
 
 	// 9. answers after submit -> session_closed
 	recClosed := httptest.NewRecorder()
-	reqClosed := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(`{"answers":[{"question_id":1,"jawaban":"A"}]}`))
+	reqClosed := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(`{"answers":[{"question_id":1,"jawaban":"A","seq":2}]}`))
 	reqClosed.AddCookie(cookie)
 	env.handler.ServeHTTP(recClosed, reqClosed)
 	assertErrorShape("session_closed", recClosed, http.StatusConflict, "session_closed")

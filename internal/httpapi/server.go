@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -25,7 +26,7 @@ type ctxKey int
 
 const (
 	ctxUserKey ctxKey = iota
-	ctxTokenHashKey
+	ctxAuthSessionKey
 )
 
 type Server struct {
@@ -404,6 +405,8 @@ func (s *Server) writeExamError(w http.ResponseWriter, err error, op string, att
 		writeErrorCode(w, http.StatusForbidden, "exam_not_open", "ujian belum dibuka atau sudah ditutup")
 	case errors.Is(err, exam.ErrAnswerTooLong):
 		writeErrorCode(w, http.StatusBadRequest, "answer_too_long", "panjang jawaban melebihi batas maksimum")
+	case errors.Is(err, exam.ErrInvalidSeq):
+		writeErrorCode(w, http.StatusBadRequest, "invalid_seq", "seq jawaban wajib berupa bilangan bulat >= 1")
 	default:
 		s.logger.Error(op+" failed", append(attrs, "err", err)...)
 		writeError(w, http.StatusInternalServerError, "internal server error")
@@ -489,6 +492,10 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+type submitExamRequest struct {
+	Answers []store.AnswerInput `json:"answers"`
+}
+
 func (s *Server) handleSubmitExam(w http.ResponseWriter, r *http.Request) {
 	user := userFromContext(r.Context())
 	sessionID, ok := pathID(r)
@@ -496,7 +503,15 @@ func (s *Server) handleSubmitExam(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid session id")
 		return
 	}
-	res, err := s.examSvc.SubmitExam(r.Context(), sessionID, user.ID)
+	var req submitExamRequest
+	if r.Body != nil {
+		err := decodeJSON(r, &req)
+		if err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+	}
+	res, err := s.examSvc.SubmitExam(r.Context(), sessionID, user.ID, req.Answers)
 	if err != nil {
 		s.writeExamError(w, err, "submit exam", "session_id", sessionID, "user_id", user.ID)
 		return
@@ -511,18 +526,23 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		user, tokenHash, err := s.authSvc.Authenticate(r.Context(), cookie.Value)
+		user, authSess, err := s.authSvc.Authenticate(r.Context(), cookie.Value)
 		if err != nil {
-			if errors.Is(err, auth.ErrUnauthorized) {
+			switch {
+			case errors.Is(err, auth.ErrSessionReplaced):
+				writeErrorCode(w, http.StatusUnauthorized, "session_replaced", "sesi telah digantikan oleh login baru; simpan antrean lokal lalu login ulang")
+			case errors.Is(err, auth.ErrSessionReleased):
+				writeErrorCode(w, http.StatusUnauthorized, "session_released", "sesi dilepas oleh proktor; login ulang untuk melanjutkan ujian")
+			case errors.Is(err, auth.ErrUnauthorized):
 				writeError(w, http.StatusUnauthorized, "unauthorized")
-				return
+			default:
+				s.logger.Error("authenticate failed", "err", err)
+				writeError(w, http.StatusInternalServerError, "internal server error")
 			}
-			s.logger.Error("authenticate failed", "err", err)
-			writeError(w, http.StatusInternalServerError, "internal server error")
 			return
 		}
 		ctx := context.WithValue(r.Context(), ctxUserKey, user)
-		ctx = context.WithValue(ctx, ctxTokenHashKey, tokenHash)
+		ctx = context.WithValue(ctx, ctxAuthSessionKey, authSess)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -593,9 +613,16 @@ func userFromContext(ctx context.Context) *store.User {
 	return u
 }
 
+func authSessionFromContext(ctx context.Context) *store.AuthSession {
+	a, _ := ctx.Value(ctxAuthSessionKey).(*store.AuthSession)
+	return a
+}
+
 func tokenHashFromContext(ctx context.Context) string {
-	h, _ := ctx.Value(ctxTokenHashKey).(string)
-	return h
+	if a := authSessionFromContext(ctx); a != nil {
+		return a.TokenHash
+	}
+	return ""
 }
 
 type statusRecorder struct {
