@@ -1,0 +1,243 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"cat-aida/internal/auth"
+	"cat-aida/internal/exam"
+	"cat-aida/internal/store"
+)
+
+type ctxKey int
+
+const (
+	ctxUserKey ctxKey = iota
+	ctxTokenHashKey
+)
+
+type Server struct {
+	authSvc  *auth.Service
+	examSvc  *exam.Service
+	store    *store.Store
+	mediaDir string
+	logger   *slog.Logger
+	mux      *http.ServeMux
+}
+
+func NewServer(st *store.Store, authSvc *auth.Service, examSvc *exam.Service, mediaDir string, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	s := &Server{
+		authSvc:  authSvc,
+		examSvc:  examSvc,
+		store:    st,
+		mediaDir: mediaDir,
+		logger:   logger,
+		mux:      http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.withLogging(withGzip(s.mux))
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("POST /api/login", s.handleLogin)
+	s.mux.Handle("POST /api/exams/{id}/start", s.requireStudent(http.HandlerFunc(s.handleStartExam)))
+
+	if s.mediaDir != "" {
+		fs := http.StripPrefix("/media/", http.FileServer(http.Dir(s.mediaDir)))
+		s.mux.Handle("GET /media/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+			fs.ServeHTTP(w, r)
+		}))
+	}
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "ok",
+		"time":   time.Now().Unix(),
+	})
+}
+
+type loginRequest struct {
+	NIS      string `json:"nis"`
+	Token    string `json:"token"`
+	Password string `json:"password"`
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req loginRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+
+	device := r.UserAgent()
+	var (
+		res *auth.LoginResult
+		err error
+	)
+	if req.Password != "" {
+		res, err = s.authSvc.LoginAdmin(r.Context(), req.NIS, req.Password, device)
+	} else {
+		res, err = s.authSvc.LoginStudent(r.Context(), req.NIS, req.Token, device)
+	}
+	if err != nil {
+		if errors.Is(err, auth.ErrInvalidCredentials) {
+			writeError(w, http.StatusUnauthorized, "nis atau token/password salah")
+			return
+		}
+		s.logger.Error("login failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     auth.CookieName,
+		Value:    res.RawToken,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	payload := map[string]any{
+		"user": map[string]any{
+			"id":   res.User.ID,
+			"nis":  res.User.NIS,
+			"nama": res.User.Nama,
+			"role": res.User.Role,
+		},
+	}
+	if res.ExamID > 0 {
+		payload["exam_id"] = res.ExamID
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleStartExam(w http.ResponseWriter, r *http.Request) {
+	user := userFromContext(r.Context())
+	examID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || examID <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid exam id")
+		return
+	}
+
+	res, err := s.examSvc.StartExam(r.Context(), examID, user.ID)
+	if err != nil {
+		if errors.Is(err, exam.ErrExamNotFound) {
+			writeError(w, http.StatusNotFound, "exam not found")
+			return
+		}
+		s.logger.Error("start exam failed", "exam_id", examID, "user_id", user.ID, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookie, err := r.Cookie(auth.CookieName)
+		if err != nil || strings.TrimSpace(cookie.Value) == "" {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		user, tokenHash, err := s.authSvc.Authenticate(r.Context(), cookie.Value)
+		if err != nil {
+			if errors.Is(err, auth.ErrUnauthorized) {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			s.logger.Error("authenticate failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		ctx := context.WithValue(r.Context(), ctxUserKey, user)
+		ctx = context.WithValue(ctx, ctxTokenHashKey, tokenHash)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) requireStudent(next http.Handler) http.Handler {
+	return s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user := userFromContext(r.Context())
+		if user == nil || user.Role != "murid" {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
+}
+
+func userFromContext(ctx context.Context) *store.User {
+	u, _ := ctx.Value(ctxUserKey).(*store.User)
+	return u
+}
+
+func tokenHashFromContext(ctx context.Context) string {
+	h, _ := ctx.Value(ctxTokenHashKey).(string)
+	return h
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (s *Server) withLogging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		if rec.status >= 500 {
+			s.logger.Error("http request",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", rec.status,
+				"dur_ms", time.Since(start).Milliseconds(),
+			)
+		} else {
+			s.logger.Debug("http request",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", rec.status,
+				"dur_ms", time.Since(start).Milliseconds(),
+			)
+		}
+	})
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(nil, r.Body, 1<<20) // 1 MB max body
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
