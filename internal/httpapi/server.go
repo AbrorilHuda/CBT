@@ -2,9 +2,11 @@ package httpapi
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"runtime"
 	"strconv"
@@ -13,6 +15,7 @@ import (
 
 	"cat-aida/internal/auth"
 	"cat-aida/internal/exam"
+	"cat-aida/internal/metrics"
 	"cat-aida/internal/store"
 )
 
@@ -24,28 +27,48 @@ const (
 )
 
 type Server struct {
-	authSvc  *auth.Service
-	examSvc  *exam.Service
-	store    *store.Store
-	mediaDir string
-	logger   *slog.Logger
-	mux      *http.ServeMux
+	authSvc     *auth.Service
+	examSvc     *exam.Service
+	store       *store.Store
+	metrics     *metrics.Registry
+	mediaDir    string
+	debugSecret string
+	logger      *slog.Logger
+	mux         *http.ServeMux
 }
 
-func NewServer(st *store.Store, authSvc *auth.Service, examSvc *exam.Service, mediaDir string, logger *slog.Logger) *Server {
+type ServerOptions struct {
+	MediaDir    string
+	DebugSecret string
+	Metrics     *metrics.Registry
+	Logger      *slog.Logger
+}
+
+func NewServer(st *store.Store, authSvc *auth.Service, examSvc *exam.Service, opts ServerOptions) *Server {
+	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
+	reg := opts.Metrics
+	if reg == nil {
+		reg = metrics.NewRegistry()
+	}
 	s := &Server{
-		authSvc:  authSvc,
-		examSvc:  examSvc,
-		store:    st,
-		mediaDir: mediaDir,
-		logger:   logger,
-		mux:      http.NewServeMux(),
+		authSvc:     authSvc,
+		examSvc:     examSvc,
+		store:       st,
+		metrics:     reg,
+		mediaDir:    opts.MediaDir,
+		debugSecret: opts.DebugSecret,
+		logger:      logger,
+		mux:         http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
+}
+
+func (s *Server) Metrics() *metrics.Registry {
+	return s.metrics
 }
 
 func (s *Server) Handler() http.Handler {
@@ -53,21 +76,34 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) registerRoutes() {
-	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
-	s.mux.HandleFunc("GET /debug/stats", s.handleDebugStats)
-	s.mux.HandleFunc("POST /api/login", s.handleLogin)
-	s.mux.Handle("POST /api/exams/{id}/start", s.requireStudent(http.HandlerFunc(s.handleStartExam)))
-	s.mux.Handle("PUT /api/sessions/{id}/answers", s.requireStudent(http.HandlerFunc(s.handleSaveAnswers)))
-	s.mux.Handle("POST /api/sessions/{id}/heartbeat", s.requireStudent(http.HandlerFunc(s.handleHeartbeat)))
-	s.mux.Handle("POST /api/sessions/{id}/submit", s.requireStudent(http.HandlerFunc(s.handleSubmitExam)))
+	s.mux.Handle("GET /healthz", s.instrument("healthz", http.HandlerFunc(s.handleHealthz)))
+	s.mux.Handle("GET /debug/stats", s.instrument("debug_stats", http.HandlerFunc(s.handleDebugStats)))
+	s.mux.Handle("POST /debug/stats/reset", s.instrument("debug_stats_reset", http.HandlerFunc(s.handleDebugStatsReset)))
+	s.mux.Handle("POST /api/login", s.instrument("login", http.HandlerFunc(s.handleLogin)))
+	s.mux.Handle("POST /api/exams/{id}/start", s.instrument("start", s.requireStudent(http.HandlerFunc(s.handleStartExam))))
+	s.mux.Handle("PUT /api/sessions/{id}/answers", s.instrument("save_answer", s.requireStudent(http.HandlerFunc(s.handleSaveAnswers))))
+	s.mux.Handle("POST /api/sessions/{id}/heartbeat", s.instrument("heartbeat", s.requireStudent(http.HandlerFunc(s.handleHeartbeat))))
+	s.mux.Handle("POST /api/sessions/{id}/submit", s.instrument("submit", s.requireStudent(http.HandlerFunc(s.handleSubmitExam))))
 
 	if s.mediaDir != "" {
 		fs := http.StripPrefix("/media/", http.FileServer(http.Dir(s.mediaDir)))
-		s.mux.Handle("GET /media/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mux.Handle("GET /media/", s.instrument("media", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
 			fs.ServeHTTP(w, r)
-		}))
+		})))
 	}
+}
+
+func (s *Server) instrument(endpoint string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		s.metrics.IncInflight()
+		defer s.metrics.DecInflight()
+
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		s.metrics.ObserveEndpoint(endpoint, time.Since(start), rec.status >= 400)
+	})
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -89,18 +125,46 @@ func (s *Server) handleDebugStats(w http.ResponseWriter, r *http.Request) {
 	runtime.ReadMemStats(&ms)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"time":            time.Now().Unix(),
-		"sqlite_sync":     s.store.SyncMode(),
-		"active_sessions": activeSessions,
-		"writer":          s.store.WriterStats(),
+		"time":              time.Now().Unix(),
+		"sqlite_sync":       s.store.SyncMode(),
+		"active_sessions":   activeSessions,
+		"active_conns":      s.metrics.ActiveConns(),
+		"inflight_requests": s.metrics.Inflight(),
+		"writer":            s.store.WriterStats(),
+		"endpoints":         s.metrics.EndpointsSnapshot(),
 		"memory": map[string]any{
-			"alloc_mb":       float64(ms.Alloc) / (1024 * 1024),
-			"heap_inuse_mb":  float64(ms.HeapInuse) / (1024 * 1024),
-			"sys_mb":         float64(ms.Sys) / (1024 * 1024),
-			"num_gc":         ms.NumGC,
-			"goroutines":     runtime.NumGoroutine(),
+			"alloc_mb":      float64(ms.Alloc) / (1024 * 1024),
+			"heap_inuse_mb": float64(ms.HeapInuse) / (1024 * 1024),
+			"sys_mb":        float64(ms.Sys) / (1024 * 1024),
+			"num_gc":        ms.NumGC,
+			"goroutines":    runtime.NumGoroutine(),
 		},
 	})
+}
+
+func (s *Server) handleDebugStatsReset(w http.ResponseWriter, r *http.Request) {
+	if !s.allowDebugReset(r) {
+		writeError(w, http.StatusForbidden, "forbidden: loopback or valid X-Debug-Secret required")
+		return
+	}
+	s.metrics.Reset()
+	s.store.ResetWriterStats()
+	writeJSON(w, http.StatusOK, map[string]any{"status": "reset"})
+}
+
+func (s *Server) allowDebugReset(r *http.Request) bool {
+	if s.debugSecret != "" {
+		provided := r.Header.Get("X-Debug-Secret")
+		if len(provided) > 0 && subtle.ConstantTimeCompare([]byte(provided), []byte(s.debugSecret)) == 1 {
+			return true
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 type loginRequest struct {

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"cat-aida/internal/metrics"
 	"cat-aida/migrations"
 	_ "modernc.org/sqlite"
 )
@@ -25,11 +26,12 @@ var (
 
 type Config struct {
 	DBPath           string
-	SyncMode         string // "normal" or "full"
+	SyncMode         string // "full" (default) or "normal"
 	BusyTimeoutMs    int
 	ReadMaxOpenConns int
 	BatchSize        int
-	BatchInterval    time.Duration
+	BatchLinger      time.Duration
+	Metrics          *metrics.Registry
 }
 
 type Store struct {
@@ -45,7 +47,7 @@ func Open(cfg Config) (*Store, error) {
 	}
 	syncMode := strings.ToUpper(strings.TrimSpace(cfg.SyncMode))
 	if syncMode == "" {
-		syncMode = "NORMAL"
+		syncMode = "FULL"
 	}
 	if syncMode != "NORMAL" && syncMode != "FULL" {
 		return nil, fmt.Errorf("invalid sqlite synchronous mode %q (must be normal or full)", cfg.SyncMode)
@@ -119,7 +121,7 @@ func Open(cfg Config) (*Store, error) {
 	return &Store{
 		writeDB:  writeDB,
 		readDB:   readDB,
-		writer:   NewBatchWriter(writeDB, cfg.BatchSize, cfg.BatchInterval, 8192),
+		writer:   NewBatchWriter(writeDB, cfg.BatchSize, cfg.BatchLinger, 8192, cfg.Metrics),
 		syncMode: syncMode,
 	}, nil
 }
@@ -148,6 +150,12 @@ func (s *Store) WriterStats() WriterStats {
 		return WriterStats{}
 	}
 	return s.writer.Stats()
+}
+
+func (s *Store) ResetWriterStats() {
+	if s.writer != nil {
+		s.writer.ResetStats()
+	}
 }
 
 func (s *Store) SyncMode() string {

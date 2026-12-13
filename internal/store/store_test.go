@@ -11,7 +11,8 @@ func TestStoreOpenPragmasAndMigrations(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.db")
 
-	st, err := Open(Config{DBPath: dbPath, SyncMode: "full"})
+	// Default SyncMode (empty string) must be FULL (2)
+	st, err := Open(Config{DBPath: dbPath})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

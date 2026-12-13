@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -17,37 +18,40 @@ import (
 	"cat-aida/internal/auth"
 	"cat-aida/internal/exam"
 	"cat-aida/internal/httpapi"
+	"cat-aida/internal/metrics"
 	"cat-aida/internal/store"
 )
 
 type Config struct {
-	Addr          string `json:"addr"`
-	DBPath        string `json:"db"`
-	MediaDir      string `json:"media"`
-	SyncMode      string `json:"sync"`
-	BatchSize     int    `json:"batch_size"`
-	BatchInterval string `json:"batch_interval"`
-	LogLevel      string `json:"log_level"`
+	Addr        string `json:"addr"`
+	DBPath      string `json:"db"`
+	MediaDir    string `json:"media"`
+	SyncMode    string `json:"sync"`
+	BatchSize   int    `json:"batch_size"`
+	BatchLinger string `json:"batch_linger"`
+	DebugSecret string `json:"debug_secret"`
+	LogLevel    string `json:"log_level"`
 }
 
 func loadConfig() (Config, time.Duration, error) {
 	cfg := Config{
-		Addr:          ":8080",
-		DBPath:        "cat.db",
-		MediaDir:      "media",
-		SyncMode:      "normal",
-		BatchSize:     200,
-		BatchInterval: "50ms",
-		LogLevel:      "info",
+		Addr:        ":8080",
+		DBPath:      "cat.db",
+		MediaDir:    "media",
+		SyncMode:    "full",
+		BatchSize:   200,
+		BatchLinger: "0ms",
+		LogLevel:    "info",
 	}
 
 	configPath := flag.String("config", "", "path to optional JSON config file")
 	addr := flag.String("addr", "", "listen address (default :8080)")
 	dbPath := flag.String("db", "", "SQLite database path (default cat.db)")
 	mediaDir := flag.String("media", "", "media directory path (default media)")
-	syncMode := flag.String("sync", "", "SQLite synchronous mode: normal|full (default normal)")
+	syncMode := flag.String("sync", "", "SQLite synchronous mode: full|normal (default full)")
 	batchSize := flag.Int("batch-size", 0, "batch writer max items per flush (default 200)")
-	batchInterval := flag.String("batch-interval", "", "batch writer flush interval (default 50ms)")
+	batchLinger := flag.String("batch-linger", "", "optional short wait to coalesce writes (default 0ms)")
+	debugSecret := flag.String("debug-secret", "", "optional secret header X-Debug-Secret for POST /debug/stats/reset")
 	logLevel := flag.String("log-level", "", "log level: debug|info|warn|error (default info)")
 	flag.Parse()
 
@@ -79,8 +83,11 @@ func loadConfig() (Config, time.Duration, error) {
 			cfg.BatchSize = n
 		}
 	}
-	if v := os.Getenv("CAT_BATCH_INTERVAL"); v != "" {
-		cfg.BatchInterval = v
+	if v := os.Getenv("CAT_BATCH_LINGER"); v != "" {
+		cfg.BatchLinger = v
+	}
+	if v := os.Getenv("CAT_DEBUG_SECRET"); v != "" {
+		cfg.DebugSecret = v
 	}
 	if v := os.Getenv("CAT_LOG_LEVEL"); v != "" {
 		cfg.LogLevel = v
@@ -102,14 +109,17 @@ func loadConfig() (Config, time.Duration, error) {
 	if *batchSize > 0 {
 		cfg.BatchSize = *batchSize
 	}
-	if *batchInterval != "" {
-		cfg.BatchInterval = *batchInterval
+	if *batchLinger != "" {
+		cfg.BatchLinger = *batchLinger
+	}
+	if *debugSecret != "" {
+		cfg.DebugSecret = *debugSecret
 	}
 	if *logLevel != "" {
 		cfg.LogLevel = *logLevel
 	}
 
-	dur, err := time.ParseDuration(cfg.BatchInterval)
+	dur, err := time.ParseDuration(cfg.BatchLinger)
 	if err != nil {
 		return cfg, 0, err
 	}
@@ -130,7 +140,7 @@ func parseLogLevel(s string) slog.Level {
 }
 
 func main() {
-	cfg, batchInterval, err := loadConfig()
+	cfg, batchLinger, err := loadConfig()
 	if err != nil {
 		slog.Error("failed to load config", "err", err)
 		os.Exit(1)
@@ -141,11 +151,13 @@ func main() {
 	}))
 	slog.SetDefault(logger)
 
+	reg := metrics.NewRegistry()
 	st, err := store.Open(store.Config{
-		DBPath:        cfg.DBPath,
-		SyncMode:      cfg.SyncMode,
-		BatchSize:     cfg.BatchSize,
-		BatchInterval: batchInterval,
+		DBPath:      cfg.DBPath,
+		SyncMode:    cfg.SyncMode,
+		BatchSize:   cfg.BatchSize,
+		BatchLinger: batchLinger,
+		Metrics:     reg,
 	})
 	if err != nil {
 		logger.Error("failed to open store", "err", err)
@@ -159,7 +171,12 @@ func main() {
 
 	authSvc := auth.NewService(st)
 	examSvc := exam.NewService(st)
-	api := httpapi.NewServer(st, authSvc, examSvc, cfg.MediaDir, logger)
+	api := httpapi.NewServer(st, authSvc, examSvc, httpapi.ServerOptions{
+		MediaDir:    cfg.MediaDir,
+		DebugSecret: cfg.DebugSecret,
+		Metrics:     reg,
+		Logger:      logger,
+	})
 
 	autoCtx, autoCancel := context.WithCancel(context.Background())
 	autoDone := make(chan struct{})
@@ -175,6 +192,14 @@ func main() {
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				reg.IncActiveConns()
+			case http.StateHijacked, http.StateClosed:
+				reg.DecActiveConns()
+			}
+		},
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -187,7 +212,7 @@ func main() {
 			"media", cfg.MediaDir,
 			"sync", st.SyncMode(),
 			"batch_size", cfg.BatchSize,
-			"batch_interval", batchInterval.String(),
+			"batch_linger", batchLinger.String(),
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server error", "err", err)

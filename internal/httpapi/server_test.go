@@ -16,6 +16,7 @@ import (
 
 	"cat-aida/internal/auth"
 	"cat-aida/internal/exam"
+	"cat-aida/internal/metrics"
 	"cat-aida/internal/store"
 )
 
@@ -42,9 +43,11 @@ func setupTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("write media: %v", err)
 	}
 
+	reg := metrics.NewRegistry()
 	st, err := store.Open(store.Config{
 		DBPath:   dbPath,
-		SyncMode: "normal",
+		SyncMode: "full",
+		Metrics:  reg,
 	})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -102,7 +105,11 @@ func setupTestEnv(t *testing.T) *testEnv {
 
 	authSvc := auth.NewService(st)
 	examSvc := exam.NewService(st)
-	srv := NewServer(st, authSvc, examSvc, mediaDir, nil)
+	srv := NewServer(st, authSvc, examSvc, ServerOptions{
+		MediaDir:    mediaDir,
+		DebugSecret: "test-debug-secret",
+		Metrics:     reg,
+	})
 
 	return &testEnv{
 		st:      st,
@@ -497,9 +504,10 @@ func TestDebugStatsEndpoint(t *testing.T) {
 	}
 
 	var body struct {
-		ActiveSessions int64             `json:"active_sessions"`
-		SQLiteSync     string            `json:"sqlite_sync"`
-		Writer         store.WriterStats `json:"writer"`
+		ActiveSessions int64                              `json:"active_sessions"`
+		SQLiteSync     string                             `json:"sqlite_sync"`
+		Writer         store.WriterStats                  `json:"writer"`
+		Endpoints      map[string]metrics.HistogramSnapshot `json:"endpoints"`
 		Memory         struct {
 			AllocMB    float64 `json:"alloc_mb"`
 			SysMB      float64 `json:"sys_mb"`
@@ -512,10 +520,51 @@ func TestDebugStatsEndpoint(t *testing.T) {
 	if body.ActiveSessions != 1 {
 		t.Fatalf("expected active_sessions=1, got %d", body.ActiveSessions)
 	}
+	if body.SQLiteSync != "FULL" {
+		t.Fatalf("expected default sqlite_sync=FULL, got %q", body.SQLiteSync)
+	}
 	if body.Writer.TotalOps == 0 || body.Writer.TotalBatches == 0 {
 		t.Fatalf("expected non-zero writer ops/batches, got %+v", body.Writer)
 	}
+	if body.Writer.QueueWait.Count == 0 || body.Writer.CommitDur.Count == 0 {
+		t.Fatalf("expected non-zero writer histograms, got %+v", body.Writer)
+	}
+	if body.Endpoints["login"].Count == 0 || body.Endpoints["start"].Count == 0 {
+		t.Fatalf("expected endpoint histograms for login/start, got %+v", body.Endpoints)
+	}
 	if body.Memory.SysMB <= 0 || body.Memory.Goroutines <= 0 {
 		t.Fatalf("expected positive memory/goroutines, got %+v", body.Memory)
+	}
+
+	// Non-loopback without secret -> 403
+	resetReqForbidden := httptest.NewRequest(http.MethodPost, "/debug/stats/reset", nil)
+	resetReqForbidden.RemoteAddr = "192.168.1.55:12345"
+	resetRecForbidden := httptest.NewRecorder()
+	env.handler.ServeHTTP(resetRecForbidden, resetReqForbidden)
+	if resetRecForbidden.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on non-loopback reset without secret, got %d", resetRecForbidden.Code)
+	}
+
+	// Non-loopback WITH valid secret -> 200
+	resetReqSecret := httptest.NewRequest(http.MethodPost, "/debug/stats/reset", nil)
+	resetReqSecret.RemoteAddr = "192.168.1.55:12345"
+	resetReqSecret.Header.Set("X-Debug-Secret", "test-debug-secret")
+	resetRecSecret := httptest.NewRecorder()
+	env.handler.ServeHTTP(resetRecSecret, resetReqSecret)
+	if resetRecSecret.Code != http.StatusOK {
+		t.Fatalf("expected 200 on reset with valid secret, got %d", resetRecSecret.Code)
+	}
+
+	// Verify counters were reset
+	reqAfter := httptest.NewRequest(http.MethodGet, "/debug/stats", nil)
+	recAfter := httptest.NewRecorder()
+	env.handler.ServeHTTP(recAfter, reqAfter)
+	var afterBody struct {
+		Writer    store.WriterStats                    `json:"writer"`
+		Endpoints map[string]metrics.HistogramSnapshot `json:"endpoints"`
+	}
+	_ = json.Unmarshal(recAfter.Body.Bytes(), &afterBody)
+	if afterBody.Writer.TotalOps != 0 || afterBody.Endpoints["login"].Count != 0 {
+		t.Fatalf("expected reset stats to be zero, got writer=%+v login=%+v", afterBody.Writer, afterBody.Endpoints["login"])
 	}
 }

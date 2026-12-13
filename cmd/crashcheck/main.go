@@ -40,7 +40,7 @@ func main() {
 	baseURL := flag.String("base-url", "", "server base URL (load mode; defaults to http://<addr>)")
 	dbPath := flag.String("db", "cat.db", "SQLite database path")
 	mediaDir := flag.String("media", "media", "media directory path")
-	syncMode := flag.String("sync", "normal", "SQLite synchronous mode: normal|full (auto mode)")
+	syncMode := flag.String("sync", "full", "SQLite synchronous mode: full|normal (auto mode)")
 	tokenFlag := flag.String("token", "", "exam token (if empty, read automatically from DB)")
 	clients := flag.Int("clients", 200, "number of virtual clients")
 	killAfter := flag.Duration("kill-after", 4*time.Second, "duration of active load before force-killing server (auto mode)")
