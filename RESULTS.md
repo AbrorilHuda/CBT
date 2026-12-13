@@ -145,3 +145,24 @@ Pengujian aktual dilakukan pada laptop Windows 10 Pro (RAM 8 GB, CPU dual-core i
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | | | | | | | | | | | |
 
+---
+
+# Catatan Audit & Pengujian Iterasi 3
+
+- **Koreksi metodologi atas tabel Iterasi 2 (Temuan B5 di [docs/STATUS.md](docs/STATUS.md))**: angka Iterasi 1 & 2 di atas dipertahankan utuh sebagai riwayat, namun perlu dicatat bahwa tabel "Sebelum vs Sesudah" Iterasi 2 membandingkan p95 sisi klien k6 (Iterasi 1) dengan p50/p95 histogram sisi server (Iterasi 2) yang menggunakan interpolasi bucket. Perbandingan langsung yang setara tetap menunjukkan hilangnya jeda tetap 50 ms (`writer.queue_wait` p50 `0.32 ms`), tetapi rasio pasti harus dibaca sebagai perkiraan.
+- **Perubahan jalur kritis pada Iterasi 3**:
+  - Penambahan langkah `POST /api/sessions/{id}/ready` sebelum menjawab soal.
+  - Soal campuran (`pilihan_ganda` + `esai`) dan koreksi sementara `menunggu_koreksi`.
+  - `POST /api/sessions/{id}/heartbeat` kini diproses di memori (tidak lagi menulis langsung ke SQLite writer; flush tiap 15 detik dalam satu transaksi + saat shutdown).
+  - Perlindungan CSRF header `X-CAT-Client`, cookie `SameSite=Strict`, CIDR allowlist panel/admin, dan backup konsisten `VACUUM INTO`.
+- **Hasil uji otomatis & keterbatasan**: seluruh paket (`auth`, `exam`, `httpapi`, `metrics`, `store`, `web`, `cmd/server`) lulus `go vet ./...` dan `go test -count=1 ./...` termasuk tes kontrak [docs/openapi.yaml](docs/openapi.yaml) dan tes backup/restore `VACUUM INTO`. `go test -race ./...` belum dijalankan secara lokal di Windows (tanpa `gcc`), tersedia di [.github/workflows/ci.yml](.github/workflows/ci.yml). Klaim kapasitas tidak berubah: sisi server terbukti hingga ~300 siswa serentak; 1000 siswa nyata dan kapasitas WiFi sekolah tetap harus diverifikasi lewat Mode Gladi di lokasi.
+
+## Ringkasan Verifikasi Beban Iterasi 3 (`cmd/loadgen`, alur `/start` -> `/ready` -> soal campuran PG+Esai + heartbeat memori -> `/submit`, `sync=full`)
+
+| Skenario | Klien | Stagger | Mode Afinitas | Server `login` p95 (ms) | Server `start` p95 (ms) | Server `ready` p95 (ms) | Server `save_answer` p95 (ms) | Server `heartbeat` p95 (ms) | Server `submit` p95 (ms) | Retry | Menyerah | Server Sys RAM (MB) | Status |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `loadgen normal` (`stress=true`, 36 PG + 4 Esai + media) | 300 | `5s` | srv=`0xC`/High, lg=`0x3`/BelowNormal | 66.07 | 78.57 | 80.77 | 22.22 | **1.65** *(p50 0.67)* | 18.40 | 0 | 0 | 145.8 | **LULUS** (16.501 req, 0% gagal) |
+| `k6 lonjakan_mulai.js` (sisi klien k6) | 100 | `5s` | default (1 mesin) | 8.45 | 10.04 | *(termasuk 100% 200)* | — | — | — | 0 | 0 | — | **LULUS** (400/400 checks) |
+| `k6 lonjakan_submit.js` (sisi klien k6) | 100 | `5s` | default (1 mesin) | 154.93 | 192.63 | *(termasuk 100% 200)* | 63.68 | — | 84.18 | 0 | 0 | — | **LULUS** (600/600 checks) |
+
+

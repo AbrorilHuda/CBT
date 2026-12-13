@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -48,6 +49,10 @@ type Config struct {
 	GladiGreenSec          float64 `json:"gladi_green_sec"`
 	GladiYellowSec         float64 `json:"gladi_yellow_sec"`
 	LogLevel               string  `json:"log_level"`
+	LogFile                string  `json:"log_file"`
+	LogMaxMB               int     `json:"log_max_mb"`
+	LogBackups             int     `json:"log_backups"`
+	OpenBrowser            bool    `json:"open_browser"`
 }
 
 type parsedConfig struct {
@@ -56,10 +61,11 @@ type parsedConfig struct {
 	heartbeatFlush time.Duration
 	backupInterval time.Duration
 	activeWindow   time.Duration
+	waitingTimeout time.Duration
 	loginLockout   time.Duration
 }
 
-func loadConfig() (parsedConfig, error) {
+func loadConfig(args []string, zeroArgs bool) (parsedConfig, error) {
 	cfg := Config{
 		Addr:                   ":8080",
 		DBPath:                 "cat.db",
@@ -79,34 +85,45 @@ func loadConfig() (parsedConfig, error) {
 		GladiGreenSec:          15,
 		GladiYellowSec:         40,
 		LogLevel:               "info",
+		LogMaxMB:               10,
+		LogBackups:             5,
+		OpenBrowser:            zeroArgs,
 	}
 
-	configPath := flag.String("config", "", "path to optional JSON config file")
-	addr := flag.String("addr", "", "listen address (default :8080)")
-	dbPath := flag.String("db", "", "SQLite database path (default cat.db)")
-	mediaDir := flag.String("media", "", "media directory path (default media)")
-	syncMode := flag.String("sync", "", "SQLite synchronous mode: full|normal (default full)")
-	batchSize := flag.Int("batch-size", 0, "batch writer max items per flush (default 200)")
-	batchLinger := flag.String("batch-linger", "", "optional short wait to coalesce writes (default 0ms)")
-	heartbeatFlush := flag.String("heartbeat-flush", "", "interval to flush in-memory heartbeat last_seen to SQLite (default 15s)")
-	debugSecret := flag.String("debug-secret", "", "optional secret header X-Debug-Secret for POST /debug/stats/reset")
-	devProxy := flag.String("dev-proxy", "", "DEV ONLY: proxy non-API routes to frontend dev server (e.g. http://localhost:5173)")
-	adminCIDRs := flag.String("admin-cidrs", "", "comma-separated IPs/CIDRs allowed to access /panel and admin endpoints (default: localhost + host LAN IPs)")
-	backupDir := flag.String("backup-dir", "", "directory for consistent VACUUM INTO backups (default data/backup)")
-	backupInterval := flag.String("backup-interval", "", "scheduled backup interval (default 24h; 0 disables)")
-	backupKeep := flag.Int("backup-keep", 0, "number of backup files to retain (default 7)")
-	hmacSecret := flag.String("hmac-secret", "", "optional HMAC secret for student PIN verification (default: stored in DB)")
-	activeWindow := flag.String("session-active-window", "", "seconds/duration before another device can take over a quiet student session (default 90s)")
-	waitingTimeout := flag.String("waiting-timeout", "", "cancel sessions stuck in menunggu_siap (package never confirmed ready) after this long (default 30m)")
-	maxEssayLen := flag.Int("max-essay-len", 0, "maximum character length for essay answers (default 5000)")
-	loginMaxFail := flag.Int("login-max-fail", -1, "max failed login attempts per NIS/IP before lockout (0 disables, default 5)")
-	loginLockout := flag.String("login-lockout", "", "login rate-limit lockout duration (default 60s)")
-	gladiFlag := flag.Bool("gladi", false, "enable field rehearsal mode (/gladi, /api/gladi/*)")
-	gladiExamID := flag.Int64("gladi-exam", 0, "exam ID used for gladi bundle (default: first exam)")
-	gladiGreen := flag.Float64("gladi-green", 0, "gladi dashboard green p95 download threshold in seconds (default 15)")
-	gladiYellow := flag.Float64("gladi-yellow", 0, "gladi dashboard yellow p95 download threshold in seconds (default 40)")
-	logLevel := flag.String("log-level", "", "log level: debug|info|warn|error (default info)")
-	flag.Parse()
+	fs := flag.NewFlagSet("cat-server", flag.ExitOnError)
+	configPath := fs.String("config", "", "path to optional JSON config file")
+	addr := fs.String("addr", "", "listen address (default :8080)")
+	dbPath := fs.String("db", "", "SQLite database path (default cat.db)")
+	mediaDir := fs.String("media", "", "media directory path (default media)")
+	syncMode := fs.String("sync", "", "SQLite synchronous mode: full|normal (default full)")
+	batchSize := fs.Int("batch-size", 0, "batch writer max items per flush (default 200)")
+	batchLinger := fs.String("batch-linger", "", "optional short wait to coalesce writes (default 0ms)")
+	heartbeatFlush := fs.String("heartbeat-flush", "", "interval to flush in-memory heartbeat last_seen to SQLite (default 15s)")
+	debugSecret := fs.String("debug-secret", "", "optional secret header X-Debug-Secret for POST /debug/stats/reset")
+	devProxy := fs.String("dev-proxy", "", "DEV ONLY: proxy non-API routes to frontend dev server (e.g. http://localhost:5173)")
+	adminCIDRs := fs.String("admin-cidrs", "", "comma-separated IPs/CIDRs allowed to access /panel and admin endpoints (default: localhost + host LAN IPs)")
+	backupDir := fs.String("backup-dir", "", "directory for consistent VACUUM INTO backups (default data/backup)")
+	backupInterval := fs.String("backup-interval", "", "scheduled backup interval (default 24h; 0 disables)")
+	backupKeep := fs.Int("backup-keep", 0, "number of backup files to retain (default 7)")
+	hmacSecret := fs.String("hmac-secret", "", "optional HMAC secret for student PIN verification (default: stored in DB)")
+	activeWindow := fs.String("session-active-window", "", "seconds/duration before another device can take over a quiet student session (default 90s)")
+	waitingTimeout := fs.String("waiting-timeout", "", "cancel sessions stuck in menunggu_siap after this long (default 30m)")
+	maxEssayLen := fs.Int("max-essay-len", 0, "maximum character length for essay answers (default 5000)")
+	loginMaxFail := fs.Int("login-max-fail", -1, "max failed login attempts per NIS/IP before lockout (0 disables, default 5)")
+	loginLockout := fs.String("login-lockout", "", "login rate-limit lockout duration (default 60s)")
+	gladiFlag := fs.Bool("gladi", false, "enable field rehearsal mode (/gladi, /api/gladi/*)")
+	gladiExamID := fs.Int64("gladi-exam", 0, "exam ID used for gladi bundle (default: first exam)")
+	gladiGreen := fs.Float64("gladi-green", 0, "gladi dashboard green p95 download threshold in seconds (default 15)")
+	gladiYellow := fs.Float64("gladi-yellow", 0, "gladi dashboard yellow p95 download threshold in seconds (default 40)")
+	logLevel := fs.String("log-level", "", "log level: debug|info|warn|error (default info)")
+	logFile := fs.String("log-file", "", "optional rotating log file path (e.g. data/logs/cat-server.log)")
+	logMaxMB := fs.Int("log-max-mb", 0, "max megabytes per log file before rotation (default 10)")
+	logBackups := fs.Int("log-backups", 0, "number of rotated log files to retain (default 5)")
+	openBrowserFlag := fs.Bool("open-browser", false, "open browser automatically on startup")
+	noBrowserFlag := fs.Bool("no-browser", false, "do not open browser automatically")
+	if err := fs.Parse(args); err != nil {
+		return parsedConfig{}, err
+	}
 
 	if *configPath != "" {
 		b, err := os.ReadFile(*configPath)
@@ -187,6 +204,9 @@ func loadConfig() (parsedConfig, error) {
 	if v := os.Getenv("CAT_LOG_LEVEL"); v != "" {
 		cfg.LogLevel = v
 	}
+	if v := os.Getenv("CAT_LOG_FILE"); v != "" {
+		cfg.LogFile = v
+	}
 
 	// Flag overrides
 	if *addr != "" {
@@ -261,6 +281,21 @@ func loadConfig() (parsedConfig, error) {
 	if *logLevel != "" {
 		cfg.LogLevel = *logLevel
 	}
+	if *logFile != "" {
+		cfg.LogFile = *logFile
+	}
+	if *logMaxMB > 0 {
+		cfg.LogMaxMB = *logMaxMB
+	}
+	if *logBackups > 0 {
+		cfg.LogBackups = *logBackups
+	}
+	if *openBrowserFlag {
+		cfg.OpenBrowser = true
+	}
+	if *noBrowserFlag {
+		cfg.OpenBrowser = false
+	}
 
 	lingerDur, err := time.ParseDuration(cfg.BatchLinger)
 	if err != nil {
@@ -281,6 +316,10 @@ func loadConfig() (parsedConfig, error) {
 	if err != nil {
 		return parsedConfig{}, err
 	}
+	waitDur, err := time.ParseDuration(cfg.WaitingTimeout)
+	if err != nil {
+		return parsedConfig{}, err
+	}
 	lockDur, err := time.ParseDuration(cfg.LoginLockout)
 	if err != nil {
 		return parsedConfig{}, err
@@ -291,6 +330,7 @@ func loadConfig() (parsedConfig, error) {
 		heartbeatFlush: hbFlushDur,
 		backupInterval: backupDur,
 		activeWindow:   winDur,
+		waitingTimeout: waitDur,
 		loginLockout:   lockDur,
 	}, nil
 }
@@ -308,16 +348,36 @@ func parseLogLevel(s string) slog.Level {
 	}
 }
 
-func main() {
-	pc, err := loadConfig()
-	if err != nil {
-		slog.Error("failed to load config", "err", err)
-		os.Exit(1)
-	}
-	cfg := pc.cfg
-	batchLinger := pc.batchLinger
+type serverApp struct {
+	srv        *http.Server
+	st         *store.Store
+	logger     *slog.Logger
+	logCloser  io.Closer
+	autoCancel context.CancelFunc
+	autoDone   chan struct{}
+	backupDone chan struct{}
+	serveErr   chan error
+}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+func startServerApp(pc parsedConfig, consoleInteractive bool) (*serverApp, error) {
+	cfg := pc.cfg
+
+	var logOut io.Writer = os.Stdout
+	var logCloser io.Closer
+	if strings.TrimSpace(cfg.LogFile) != "" {
+		rf, err := newRotatingFileWriter(cfg.LogFile, cfg.LogMaxMB, cfg.LogBackups)
+		if err != nil {
+			return nil, fmt.Errorf("open log file %s: %w", cfg.LogFile, err)
+		}
+		logCloser = rf
+		if consoleInteractive {
+			logOut = io.MultiWriter(os.Stdout, rf)
+		} else {
+			logOut = rf
+		}
+	}
+
+	logger := slog.New(slog.NewJSONHandler(logOut, &slog.HandlerOptions{
 		Level: parseLogLevel(cfg.LogLevel),
 	}))
 	slog.SetDefault(logger)
@@ -327,26 +387,26 @@ func main() {
 		DBPath:                 cfg.DBPath,
 		SyncMode:               cfg.SyncMode,
 		BatchSize:              cfg.BatchSize,
-		BatchLinger:            batchLinger,
+		BatchLinger:            pc.batchLinger,
 		HeartbeatFlushInterval: pc.heartbeatFlush,
 		BackupDir:              cfg.BackupDir,
 		BackupKeep:             cfg.BackupKeep,
 		Metrics:                reg,
 	})
 	if err != nil {
-		logger.Error("failed to open store", "err", err)
-		os.Exit(1)
-	}
-	defer func() {
-		if err := st.Close(); err != nil {
-			logger.Error("failed to close store", "err", err)
+		if logCloser != nil {
+			_ = logCloser.Close()
 		}
-	}()
+		return nil, fmt.Errorf("open store: %w", err)
+	}
 
 	hmacSecret, err := st.EnsureHMACSecret(context.Background(), cfg.HMACSecret)
 	if err != nil {
-		logger.Error("failed to initialize hmac secret", "err", err)
-		os.Exit(1)
+		_ = st.Close()
+		if logCloser != nil {
+			_ = logCloser.Close()
+		}
+		return nil, fmt.Errorf("init hmac secret: %w", err)
 	}
 
 	authSvc := auth.NewService(st, auth.ServiceOptions{
@@ -355,18 +415,18 @@ func main() {
 	})
 	rateLimiter := auth.NewLoginRateLimiter(cfg.LoginMaxFail, pc.loginLockout)
 	examSvc := exam.NewService(st)
-	if d, err := time.ParseDuration(cfg.WaitingTimeout); err == nil {
-		examSvc.SetWaitingTimeout(d)
-	} else {
-		logger.Error("invalid waiting_timeout", "value", cfg.WaitingTimeout, "err", err)
-		os.Exit(1)
-	}
+	examSvc.SetWaitingTimeout(pc.waitingTimeout)
 	examSvc.SetMaxEssayLen(cfg.MaxEssayLen)
+
 	adminCIDRList, err := httpapi.ParseAdminCIDRs(cfg.AdminCIDRs)
 	if err != nil {
-		logger.Error("invalid admin_cidrs", "value", cfg.AdminCIDRs, "err", err)
-		os.Exit(1)
+		_ = st.Close()
+		if logCloser != nil {
+			_ = logCloser.Close()
+		}
+		return nil, fmt.Errorf("invalid admin_cidrs: %w", err)
 	}
+
 	api := httpapi.NewServer(st, authSvc, examSvc, httpapi.ServerOptions{
 		MediaDir:       cfg.MediaDir,
 		DebugSecret:    cfg.DebugSecret,
@@ -412,45 +472,137 @@ func main() {
 		},
 	}
 
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		autoCancel()
+		<-autoDone
+		<-backupDone
+		_ = st.Close()
+		if logCloser != nil {
+			_ = logCloser.Close()
+		}
+		return nil, fmt.Errorf("listen %s: %w", cfg.Addr, err)
+	}
+
+	lanIPs := httpapi.DetectLANIPs()
+	_, port, _ := net.SplitHostPort(cfg.Addr)
+	if port == "" {
+		port = "8080"
+	}
+
+	logger.Info("CAT server starting",
+		"addr", cfg.Addr,
+		"db", cfg.DBPath,
+		"media", cfg.MediaDir,
+		"sync", st.SyncMode(),
+		"batch_size", cfg.BatchSize,
+		"batch_linger", pc.batchLinger.String(),
+		"gladi", cfg.GladiEnabled,
+		"lan_ips", lanIPs,
+	)
+
+	if consoleInteractive {
+		for _, ip := range lanIPs {
+			fmt.Fprintf(os.Stderr, "  LAN URL : http://%s:%s/  (Gladi: http://%s:%s/gladi | Dashboard: http://%s:%s/gladi/dashboard | QR: http://%s:%s/qr)\n",
+				ip, port, ip, port, ip, port, ip, port)
+		}
+		if cfg.OpenBrowser {
+			if len(lanIPs) > 0 {
+				qrTarget := fmt.Sprintf("http://%s:%s/", lanIPs[0], port)
+				if cfg.GladiEnabled {
+					qrTarget = fmt.Sprintf("http://%s:%s/gladi", lanIPs[0], port)
+				}
+				printConsoleQR(qrTarget)
+			}
+			hasAdmin, _ := st.HasAdmin(context.Background())
+			startURL := fmt.Sprintf("http://127.0.0.1:%s/panel", port)
+			if !hasAdmin {
+				startURL = fmt.Sprintf("http://127.0.0.1:%s/setup", port)
+			}
+			openBrowser(startURL)
+		}
+	}
+
+	serveErr := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+		}
+		close(serveErr)
+	}()
+
+	return &serverApp{
+		srv:        srv,
+		st:         st,
+		logger:     logger,
+		logCloser:  logCloser,
+		autoCancel: autoCancel,
+		autoDone:   autoDone,
+		backupDone: backupDone,
+		serveErr:   serveErr,
+	}, nil
+}
+
+func (a *serverApp) Shutdown() {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := a.srv.Shutdown(ctx); err != nil {
+		a.logger.Error("http shutdown error", "err", err)
+	}
+	a.autoCancel()
+	<-a.autoDone
+	<-a.backupDone
+	a.logger.Info("flushing heartbeats and batch writer before closing database")
+	if err := a.st.Close(); err != nil {
+		a.logger.Error("failed to close store", "err", err)
+	}
+	if a.logCloser != nil {
+		_ = a.logCloser.Close()
+	}
+}
+
+func main() {
+	var subcmd string
+	rawArgs := os.Args[1:]
+	if len(rawArgs) > 0 {
+		switch strings.ToLower(rawArgs[0]) {
+		case "install", "uninstall", "start", "stop", "run":
+			subcmd = strings.ToLower(rawArgs[0])
+			rawArgs = rawArgs[1:]
+		}
+	}
+
+	zeroArgs := len(os.Args) == 1
+	pc, err := loadConfig(rawArgs, zeroArgs)
+	if err != nil {
+		slog.Error("failed to load config", "err", err)
+		os.Exit(1)
+	}
+
+	if subcmd != "" {
+		if err := handleServiceCommand(subcmd, pc, rawArgs); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	app, err := startServerApp(pc, true)
+	if err != nil {
+		slog.Error("failed to start server", "err", err)
+		os.Exit(1)
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
-	go func() {
-		lanIPs := httpapi.DetectLANIPs()
-		_, port, _ := net.SplitHostPort(cfg.Addr)
-		if port == "" {
-			port = "8080"
+	select {
+	case sig := <-sigCh:
+		app.logger.Info("shutdown signal received", "signal", sig.String())
+	case err := <-app.serveErr:
+		if err != nil {
+			app.logger.Error("server error", "err", err)
 		}
-		logger.Info("CAT server starting",
-			"addr", cfg.Addr,
-			"db", cfg.DBPath,
-			"media", cfg.MediaDir,
-			"sync", st.SyncMode(),
-			"batch_size", cfg.BatchSize,
-			"batch_linger", batchLinger.String(),
-			"gladi", cfg.GladiEnabled,
-			"lan_ips", lanIPs,
-		)
-		for _, ip := range lanIPs {
-			fmt.Fprintf(os.Stderr, "  LAN URL : http://%s:%s/gladi  (Dashboard: http://%s:%s/gladi/dashboard | QR: http://%s:%s/qr)\n", ip, port, ip, port, ip, port)
-		}
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("server error", "err", err)
-			os.Exit(1)
-		}
-	}()
-
-	sig := <-sigCh
-	logger.Info("shutdown signal received", "signal", sig.String())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		logger.Error("http shutdown error", "err", err)
 	}
-	autoCancel()
-	<-autoDone
-	<-backupDone
-	logger.Info("flushing batch writer and closing database")
-	// defer st.Close() flushes remaining queued writes before exiting.
+	app.Shutdown()
 }

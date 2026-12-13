@@ -182,3 +182,60 @@ go test ./...
 ```
 
 > **Catatan `-race`:** Mesin Windows pengembangan tidak memiliki `gcc`/MinGW sehingga `go test -race ./...` belum dijalankan secara lokal di Windows. Workflow GitHub Actions di [.github/workflows/ci.yml](.github/workflows/ci.yml) disediakan untuk menjalankan `go vet ./...`, `go test -race -v ./...` di runner Linux (`ubuntu-latest`), serta cross-compile `windows/amd64` tanpa CGO.
+
+---
+
+## 9. Perubahan & Fitur Iterasi 3 (Kesiapan Frontend & Rilis)
+
+### A. Alur Timer Setelah Paket Siap (`/ready`) & Tipe Soal Campuran
+- `POST /api/exams/{id}/start` membuat sesi dengan status `menunggu_siap` (`started_at: null`, `deadline_at: null`, `durasi_detik`). Timer **belum berjalan** sampai klien selesai mengunduh soal & media lalu memanggil `POST /api/sessions/{id}/ready` (idempotent).
+- Jawaban sebelum `/ready` ditolak (`409 session_not_ready`); sesi `menunggu_siap` yang melebihi `-waiting-timeout` (default `30m`) dibatalkan otomatis; auto-submit hanya memproses sesi `berjalan`.
+- Soal mendukung `pilihan_ganda` dan `esai` (panjang maksimal `-max-essay-len`, default `5000` karakter; melebihi batas -> `400 answer_too_long`). Ujian yang memuat soal `esai` otomatis berstatus `menunggu_koreksi` saat submit dengan skor sementara dari soal PG; kolom `nilai_manual` & `koreksi_status` sudah disiapkan di tabel `answers`.
+- Kontrak lengkap frontend murid & gladi terdokumentasi di [docs/openapi.yaml](docs/openapi.yaml) (OpenAPI 3.1.0), termasuk format error seragam `{"code":"...","error":"..."}`.
+
+### B. Heartbeat Ringan di Memori
+- `POST /api/sessions/{id}/heartbeat` memperbarui `last_seen` di memori (tanpa memblokir SQLite writer) dan mem-flush seluruh entri dirty dalam **satu transaksi** setiap `-heartbeat-flush` (default `15s`) serta saat graceful shutdown. Pemeriksaan takeover `device_id` membaca langsung dari memori.
+
+### C. Hosting Frontend (`internal/web`), `build.ps1`, dan Mode Dev
+- Paket `internal/web` menanam `internal/web/dist` ke binary via `//go:embed all:dist` (saat ini berisi placeholder untuk `/` murid dan `/panel` admin/proktor).
+- Aset berhash (`/assets/*`) disajikan dengan `Cache-Control: public, max-age=31536000, immutable` dan mendukung berkas pra-kompres `.gz` (berdasarkan `Accept-Encoding: gzip`; tanpa brotli karena HTTP polos). `index.html` dan fallback SPA memakai `Cache-Control: no-cache`.
+- Bangun produksi lengkap (frontend di `web/` + 4 binary Go):
+  ```powershell
+  .\build.ps1
+  # Atau tanpa folder web/:
+  .\build.ps1 -SkipWeb
+  ```
+- Mode pengembangan frontend (Vite):
+  ```powershell
+  .\bin\cat-server.exe -dev-proxy http://localhost:5173
+  ```
+
+### D. Pembatasan Akses (CIDR, `SameSite=Strict`, Anti-CSRF)
+- `/panel`, `/panel/*`, `/gladi/dashboard`, `/setup`, `/api/setup`, `/api/proktor/*`, `/api/admin/*`, `/api/gladi/summary`, `/api/gladi/reports` hanya diizinkan dari CIDR yang terdaftar di `-admin-cidrs` / `CAT_ADMIN_CIDRS` (default: `127.0.0.1/32`, `::1/128`, plus IP LAN laptop server sendiri). IP lain ditolak `403 admin_cidr_denied`.
+- Cookie sesi memakai `HttpOnly; SameSite=Strict`. Seluruh permintaan mutasi (`POST`/`PUT`/`PATCH`/`DELETE`) ke `/api/*` wajib menyertakan header kustom `X-CAT-Client` (mis. `X-CAT-Client: cat-student-web`); tanpa header ini ditolak `403 csrf_header_required`.
+
+### E. Backup Konsisten (`VACUUM INTO`) & Cara Restore
+> **PERINGATAN KERAS:** **JANGAN PERNAH** menyalin file `cat.db` secara manual (`copy` / Explorer) saat `cat-server.exe` masih hidup dalam mode WAL — file hasil salinan bisa korup atau kehilangan transaksi yang masih berada di `cat.db-wal`.
+
+- Server membuat backup snapshot tunggal yang konsisten menggunakan `VACUUM INTO` ke `data/backup/cat-YYYYMMDD-HHMMSS.db`:
+  - **Otomatis sebelum migrasi** saat mendeteksi file migrasi baru pada DB yang sudah berisi data.
+  - **Terjadwal harian** (`-backup-interval 24h`, `-backup-keep 7`, `-backup-dir data/backup`).
+  - **Manual lewat API admin**: `POST /api/admin/backup` dan `GET /api/admin/backups`.
+- **Cara Restore dari Backup**:
+  1. Hentikan server terlebih dahulu (`cat-server.exe stop` atau `Ctrl+C` pada mode konsol).
+  2. Pindahkan/arsipkan `cat.db`, `cat.db-wal`, dan `cat.db-shm` yang lama ke folder lain (jangan tinggalkan `-wal`/`-shm` lama!).
+  3. Salin file backup terpilih `data\backup\cat-YYYYMMDD-HHMMSS.db` menjadi `cat.db`.
+  4. Jalankan kembali `cat-server.exe` (atau `cat-server.exe start`) dan cek `GET /healthz`.
+
+### F. Windows Service, Log Rotasi, Firewall, & Wizard `/setup`
+- **Tanpa argumen** (mis. klik ganda `cat-server.exe`): masuk mode konsol, mencetak IP LAN + QR di terminal, dan otomatis membuka browser ke `/setup` (bila belum ada admin) atau `/panel` (bila admin sudah ada). Wizard `/setup` otomatis nonaktif (`404`) setelah akun admin pertama dibuat.
+- **Mode Windows Service** (memakai `github.com/kardianos/service`, jalankan PowerShell/CMD sebagai **Administrator**):
+  ```cmd
+  bin\cat-server.exe install -addr :8080 -db data\cat.db -media data\media -log-file data\logs\cat-server.log
+  bin\cat-server.exe start
+  bin\cat-server.exe stop
+  bin\cat-server.exe uninstall
+  ```
+  - `install` otomatis mengonfigurasi restart otomatis saat crash (`sc failure ... restart/5000`) dan menambahkan aturan inbound Windows Firewall (`netsh advfirewall`) untuk port yang dipilih.
+  - `-log-file` mendukung rotasi otomatis berdasarkan ukuran (`-log-max-mb 10`, `-log-backups 5`).
+
