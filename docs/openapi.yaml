@@ -1,0 +1,740 @@
+openapi: 3.1.0
+info:
+  title: CAT Offline Sekolah API
+  version: 0.3.0
+  description: |
+    Kontrak HTTP JSON untuk aplikasi ujian CAT sekolah 100% offline (Go + SQLite).
+    Dokumen ini menjadi acuan tunggal pengembangan frontend murid (React + Vite) dan klien Mode Gladi.
+
+    ### Autentikasi & Keamanan
+    - Login mengeluarkan cookie sesi opaque `cat_session` (`HttpOnly`, `SameSite=Strict` pada Tahap 6, `Path=/`).
+    - Semua permintaan mutasi (`POST`, `PUT`, `PATCH`, `DELETE`) dari frontend wajib menyertakan header kustom
+      `X-CAT-Client: web` (atau nilai non-kosong lain) sebagai perlindungan CSRF tambahan.
+    - Kolom kunci jawaban (`kunci`) **tidak pernah** dikirim ke endpoint murid maupun gladi.
+
+    ### Format Error Seragam
+    Seluruh respons non-2xx API mengembalikan JSON dengan bentuk seragam:
+    ```json
+    {"code": "stable_machine_code", "error": "pesan yang dapat dibaca manusia"}
+    ```
+    Klien wajib bercabang berdasarkan field `code`, bukan teks `error`.
+
+servers:
+  - url: http://localhost:8080
+    description: Server laptop lokal (LAN memakai http://<IP-laptop>:8080)
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: cat_session
+  parameters:
+    csrfHeader:
+      name: X-CAT-Client
+      in: header
+      required: false
+      description: Header kustom anti-CSRF untuk permintaan mutasi dari browser (diwajibkan pada mode produksi).
+      schema:
+        type: string
+        example: cat-student-web
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [code, error]
+      properties:
+        code:
+          type: string
+          description: |
+            Kode stabil: `bad_request`, `unauthorized`, `forbidden`, `not_found`, `invalid_credentials`,
+            `needs_release`, `rate_limited`, `exam_not_found`, `exam_not_open`, `session_not_found`,
+            `session_not_ready`, `session_closed`, `answer_too_long`, `gladi_disabled`, `csrf_header_required`,
+            `internal_error`.
+          example: session_not_ready
+        error:
+          type: string
+          example: "sesi belum dimulai: panggil /ready setelah paket soal siap"
+    RateLimitError:
+      allOf:
+        - $ref: '#/components/schemas/ErrorResponse'
+        - type: object
+          required: [retry_after_seconds]
+          properties:
+            retry_after_seconds:
+              type: integer
+              example: 60
+    UserSummary:
+      type: object
+      required: [id, nis, nama, role]
+      properties:
+        id: { type: integer, format: int64, example: 2 }
+        nis: { type: string, example: "NIS0001" }
+        nama: { type: string, example: "Siswa Uji 0001" }
+        role:
+          type: string
+          enum: [murid, guru, proktor, admin]
+    LoginStudentRequest:
+      type: object
+      required: [nis, pin, token_ujian, device_id]
+      properties:
+        nis: { type: string, example: "NIS0001" }
+        pin: { type: string, minLength: 8, maxLength: 8, example: "3D5CVMLK" }
+        token_ujian: { type: string, example: "KZK97C" }
+        device_id:
+          type: string
+          description: Identitas perangkat unik yang disimpan di localStorage browser.
+          example: "dev-8f1a2c3d"
+    LoginAdminRequest:
+      type: object
+      required: [nis, password]
+      properties:
+        nis: { type: string, example: "admin" }
+        password: { type: string, format: password }
+        device_id: { type: string, example: "proktor-browser" }
+    LoginResponse:
+      type: object
+      required: [user]
+      properties:
+        user: { $ref: '#/components/schemas/UserSummary' }
+        exam_id:
+          type: integer
+          format: int64
+          description: ID ujian yang cocok dengan `token_ujian` (hadir pada login murid).
+          example: 1
+    QuestionOption:
+      type: object
+      required: [kode, teks]
+      properties:
+        kode: { type: string, example: "A" }
+        teks: { type: string, example: "Pilihan A untuk soal 1" }
+    StudentQuestion:
+      type: object
+      description: Representasi soal untuk murid. TIDAK PERNAH memuat kolom `kunci`.
+      required: [id, tipe, isi, poin]
+      properties:
+        id: { type: integer, format: int64, example: 1 }
+        tipe:
+          type: string
+          enum: [pilihan_ganda, esai, benar_salah, pilihan_ganda_kompleks, isian_singkat]
+          example: pilihan_ganda
+        isi: { type: string, example: "Perhatikan informasi berikut dan pilihlah jawaban paling tepat." }
+        opsi:
+          type: array
+          description: Hadir untuk soal berpilihan (`pilihan_ganda`), dihilangkan untuk `esai`.
+          items: { $ref: '#/components/schemas/QuestionOption' }
+        poin: { type: number, example: 2.5 }
+        group_id:
+          type: string
+          description: Penanda blok wacana; soal dengan `group_id` sama selalu berurutan sebagai satu blok.
+          example: "wacana-1"
+        media:
+          type: string
+          description: Nama berkas gambar di bawah `/media/{media}` bila soal memiliki media.
+          example: "soal-04.webp"
+        max_length:
+          type: integer
+          description: Batas panjang karakter (rune) jawaban untuk soal `esai`.
+          example: 5000
+    SavedAnswer:
+      type: object
+      required: [question_id, jawaban]
+      properties:
+        question_id: { type: integer, format: int64, example: 1 }
+        jawaban: { type: string, example: "A" }
+    StartResponse:
+      type: object
+      required: [session_id, exam_id, judul, status, durasi_detik, started_at, deadline_at, remaining_seconds, urutan_soal, questions, answers]
+      properties:
+        session_id: { type: integer, format: int64, example: 1 }
+        exam_id: { type: integer, format: int64, example: 1 }
+        judul: { type: string, example: "Ujian Simulasi CAT Sekolah" }
+        status:
+          type: string
+          enum: [menunggu_siap, berjalan, selesai, menunggu_koreksi]
+          example: menunggu_siap
+        durasi_detik: { type: integer, format: int64, example: 5400 }
+        started_at:
+          type: ["integer", "null"]
+          format: int64
+          description: "`null` selama status `menunggu_siap` (timer belum dimulai)."
+        deadline_at:
+          type: ["integer", "null"]
+          format: int64
+          description: "`null` selama status `menunggu_siap`."
+        remaining_seconds:
+          type: integer
+          format: int64
+          description: Waktu tersisa menurut jam server (sama dengan `durasi_detik` saat `menunggu_siap`).
+          example: 5400
+        urutan_soal:
+          type: array
+          items: { type: integer, format: int64 }
+        questions:
+          type: array
+          items: { $ref: '#/components/schemas/StudentQuestion' }
+        answers:
+          type: array
+          description: Jawaban yang sudah tersimpan (untuk resume).
+          items: { $ref: '#/components/schemas/SavedAnswer' }
+    ReadyResponse:
+      type: object
+      required: [session_id, status, durasi_detik, started_at, deadline_at, remaining_seconds, server_time]
+      properties:
+        session_id: { type: integer, format: int64, example: 1 }
+        status:
+          type: string
+          enum: [berjalan, selesai, menunggu_koreksi]
+          example: berjalan
+        durasi_detik: { type: integer, format: int64, example: 5400 }
+        started_at: { type: integer, format: int64, example: 1797150000 }
+        deadline_at: { type: integer, format: int64, example: 1797155400 }
+        remaining_seconds: { type: integer, format: int64, example: 5400 }
+        server_time: { type: integer, format: int64, example: 1797150000 }
+    SaveAnswersRequest:
+      type: object
+      required: [answers]
+      properties:
+        answers:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/SavedAnswer' }
+    SaveAnswersResponse:
+      type: object
+      required: [saved, remaining_seconds]
+      properties:
+        saved: { type: integer, example: 1 }
+        remaining_seconds: { type: integer, format: int64, example: 5120 }
+    HeartbeatResponse:
+      type: object
+      required: [remaining_seconds, status, server_time]
+      properties:
+        remaining_seconds: { type: integer, format: int64, example: 5100 }
+        status:
+          type: string
+          enum: [menunggu_siap, berjalan, selesai, menunggu_koreksi]
+        server_time: { type: integer, format: int64, example: 1797150300 }
+    SubmitResponse:
+      type: object
+      required: [session_id, status, skor, needs_manual_grading, remaining_seconds]
+      properties:
+        session_id: { type: integer, format: int64, example: 1 }
+        status:
+          type: string
+          enum: [selesai, menunggu_koreksi]
+          description: "`selesai` jika semua soal dikoreksi otomatis; `menunggu_koreksi` jika ujian memuat soal `esai`."
+        skor:
+          type: number
+          description: Skor akhir (bila `selesai`) atau skor sementara dari soal otomatis (bila `menunggu_koreksi`).
+          example: 75
+        needs_manual_grading: { type: boolean, example: true }
+        remaining_seconds: { type: integer, format: int64, example: 0 }
+    GladiPackResponse:
+      type: object
+      required: [exam_id, judul, durasi_detik, questions]
+      properties:
+        exam_id: { type: integer, format: int64, example: 1 }
+        judul: { type: string, example: "Ujian Simulasi CAT Sekolah" }
+        durasi_detik: { type: integer, format: int64, example: 5400 }
+        questions:
+          type: array
+          items: { $ref: '#/components/schemas/StudentQuestion' }
+    GladiReportRequest:
+      type: object
+      required: [device_id, download_ms, download_bytes, save_p50_ms, save_p95_ms, retries, failures]
+      properties:
+        device_id: { type: string, example: "hp-abc123" }
+        user_agent: { type: string, example: "Mozilla/5.0 (Linux; Android 13)" }
+        download_ms: { type: number, example: 2350.5 }
+        download_bytes: { type: integer, format: int64, example: 1540000 }
+        save_p50_ms: { type: number, example: 8.2 }
+        save_p95_ms: { type: number, example: 19.4 }
+        retries: { type: integer, example: 0 }
+        failures: { type: integer, example: 0 }
+
+paths:
+  /healthz:
+    get:
+      summary: Cek kesehatan server
+      responses:
+        '200':
+          description: Server sehat
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, time]
+                properties:
+                  status: { type: string, example: ok }
+                  time: { type: integer, format: int64 }
+
+  /api/login:
+    post:
+      summary: Login murid (NIS + PIN + token ujian + device_id) atau admin/proktor (NIS + password)
+      parameters:
+        - $ref: '#/components/parameters/csrfHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/LoginStudentRequest'
+                - $ref: '#/components/schemas/LoginAdminRequest'
+      responses:
+        '200':
+          description: Login berhasil; mengatur cookie `cat_session` (HttpOnly).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginResponse' }
+        '400':
+          description: JSON tidak valid
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: Kredensial salah atau pintu token ujian ditutup (`code=invalid_credentials`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: Sesi aktif pada perangkat lain dalam jendela aktif (`code=needs_release`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example:
+                code: needs_release
+                error: "sesi masih aktif di perangkat lain, hubungi proktor untuk release"
+        '429':
+          description: Rate limit login per NIS/IP terlampaui (`code=rate_limited`)
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RateLimitError' }
+
+  /api/exams/{id}/start:
+    post:
+      summary: Buat/lanjutkan sesi ujian (idempotent, status awal menunggu_siap, timer belum jalan)
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - $ref: '#/components/parameters/csrfHeader'
+      responses:
+        '200':
+          description: Paket soal (tanpa kunci) dan info sesi
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StartResponse' }
+        '401':
+          description: Belum login
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: Bukan murid (`forbidden`) atau di luar jendela ujian (`exam_not_open`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: Ujian tidak ditemukan (`exam_not_found`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/sessions/{id}/ready:
+    post:
+      summary: Konfirmasi paket soal & media siap di klien; memulai timer ujian secara idempotent
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - $ref: '#/components/parameters/csrfHeader'
+      responses:
+        '200':
+          description: Timer dimulai (`status=berjalan`) atau mengembalikan nilai yang sama bila sudah pernah dipanggil
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReadyResponse' }
+        '401':
+          description: Belum login
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: Sesi milik murid lain (`forbidden`) atau di luar jendela ujian (`exam_not_open`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: Sesi tidak ditemukan (`session_not_found`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/sessions/{id}/answers:
+    put:
+      summary: Simpan / perbarui satu atau lebih jawaban (PG maupun esai)
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - $ref: '#/components/parameters/csrfHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SaveAnswersRequest' }
+      responses:
+        '200':
+          description: Jawaban benar-benar sudah COMMIT ke SQLite
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SaveAnswersResponse' }
+        '400':
+          description: Body tidak valid (`bad_request`) atau teks esai melebihi batas (`answer_too_long`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: Belum login
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: Sesi milik murid lain (`forbidden`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: Sesi tidak ditemukan (`session_not_found`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: Belum `/ready` (`session_not_ready`) atau sudah selesai / lewat `deadline_at + 5s` (`session_closed`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/sessions/{id}/heartbeat:
+    post:
+      summary: Heartbeat ringan (memperbarui last_seen di memori, mengembalikan waktu server & sisa detik)
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - $ref: '#/components/parameters/csrfHeader'
+      responses:
+        '200':
+          description: Heartbeat diterima
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HeartbeatResponse' }
+        '401':
+          description: Belum login
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: Sesi milik murid lain (`forbidden`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: Sesi tidak ditemukan (`session_not_found`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/sessions/{id}/submit:
+    post:
+      summary: Kumpulkan ujian secara idempotent dan hitung skor otomatis
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - $ref: '#/components/parameters/csrfHeader'
+      responses:
+        '200':
+          description: Ujian selesai atau menunggu koreksi esai
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmitResponse' }
+        '401':
+          description: Belum login
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: Sesi milik murid lain (`forbidden`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: Sesi tidak ditemukan (`session_not_found`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: Belum `/ready` (`session_not_ready`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /media/{filename}:
+    get:
+      summary: Sajikan berkas media soal (.webp) dengan header Cache-Control
+      parameters:
+        - name: filename
+          in: path
+          required: true
+          schema: { type: string, example: "soal-04.webp" }
+      responses:
+        '200':
+          description: Berkas biner media
+        '404':
+          description: Berkas tidak ditemukan
+
+  /gladi:
+    get:
+      summary: Halaman HTML+JS vanilla Mode Gladi untuk HP (hanya aktif jika mode gladi menyala)
+      responses:
+        '200':
+          description: Halaman HTML Mode Gladi
+        '404':
+          description: Mode gladi tidak aktif (`code=gladi_disabled`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/gladi/pack:
+    get:
+      summary: Unduh paket soal gladi (ukuran & media sama dengan ujian nyata, tanpa kunci jawaban)
+      responses:
+        '200':
+          description: Paket soal gladi tanpa kunci
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GladiPackResponse' }
+        '404':
+          description: Mode gladi nonaktif (`gladi_disabled`) atau ujian tidak ada (`exam_not_found`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/gladi/ready:
+    post:
+      summary: Simulasi langkah konfirmasi paket siap pada Mode Gladi
+      responses:
+        '200':
+          description: Konfirmasi gladi diterima
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, durasi_detik, remaining_seconds, server_time]
+                properties:
+                  status: { type: string, example: berjalan }
+                  durasi_detik: { type: integer, format: int64 }
+                  remaining_seconds: { type: integer, format: int64 }
+                  server_time: { type: integer, format: int64 }
+        '404':
+          description: Mode gladi nonaktif (`gladi_disabled`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/gladi/answer:
+    put:
+      summary: Simulasi simpan jawaban pada Mode Gladi (melewati single writer SQLite)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [device_id, question_id, jawaban]
+              properties:
+                device_id: { type: string }
+                question_id: { type: integer, format: int64 }
+                jawaban: { type: string }
+      responses:
+        '200':
+          description: Tersimpan
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [saved, server_time]
+                properties:
+                  saved: { type: integer, example: 1 }
+                  server_time: { type: integer, format: int64 }
+        '404':
+          description: Mode gladi nonaktif (`gladi_disabled`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/gladi/heartbeat:
+    post:
+      summary: Simulasi heartbeat pada Mode Gladi
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                device_id: { type: string }
+      responses:
+        '200':
+          description: OK
+        '404':
+          description: Mode gladi nonaktif (`gladi_disabled`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/gladi/report:
+    post:
+      summary: Kirim laporan hasil simulasi perangkat gladi ke server
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GladiReportRequest' }
+      responses:
+        '200':
+          description: Laporan tercatat di tabel `gladi_reports`
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recorded]
+                properties:
+                  recorded: { type: boolean, example: true }
+        '400':
+          description: Input tidak valid (`bad_request`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: Mode gladi nonaktif (`gladi_disabled`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /qr:
+    get:
+      summary: Gambar QR Code PNG menuju `/gladi` (atau parameter `?url=...`)
+      parameters:
+        - name: url
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Gambar PNG 256x256
+          content:
+            image/png: {}
+
+  /gladi/dashboard:
+    get:
+      summary: Dashboard HTML Mode Gladi (diproteksi login admin/proktor & CIDR panel)
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Halaman dashboard gladi
+        '401':
+          description: Form login proktor/admin
+
+  /api/gladi/summary:
+    get:
+      summary: Ringkasan statistik gladi & indikator lampu lalu lintas (admin/proktor)
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Statistik perangkat, p50/p95/maks waktu unduh, retry/gagal, lampu hijau/kuning/merah
+        '401':
+          description: Belum login
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/gladi/reports:
+    delete:
+      summary: Hapus semua data laporan gladi (admin/proktor)
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Laporan terhapus
+        '401':
+          description: Belum login
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/proktor/users/{id}/release:
+    post:
+      summary: Lepaskan sesi aktif murid agar bisa login dari perangkat baru (admin/proktor/guru)
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: Sesi dilepaskan
+
+  /api/proktor/exams/{id}/token:
+    post:
+      summary: Buka/tutup pintu token ujian atau ganti token (admin/proktor/guru)
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [active]
+              properties:
+                active: { type: boolean }
+                token: { type: string }
+      responses:
+        '200':
+          description: Status token diperbarui
+
+  /api/proktor/gladi/config:
+    post:
+      summary: Aktifkan/nonaktifkan Mode Gladi dan pilih ID ujian gladi (admin/proktor/guru)
+      security: [{ sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+                exam_id: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: Konfigurasi gladi diperbarui
