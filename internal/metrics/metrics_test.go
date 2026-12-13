@@ -33,3 +33,32 @@ func TestHistogramPercentilesAndReset(t *testing.T) {
 		t.Fatalf("expected zeroed snapshot after reset, got %+v", snap2)
 	}
 }
+
+func TestB7Errors5xxOnlyAndPerEndpointWriterMetrics(t *testing.T) {
+	reg := NewRegistry()
+	reg.ObserveEndpointStatus("login", 5*time.Millisecond, 200)
+	reg.ObserveEndpointStatus("login", 6*time.Millisecond, 401)
+	reg.ObserveEndpointStatus("login", 7*time.Millisecond, 409)
+	reg.ObserveEndpointStatus("login", 8*time.Millisecond, 429)
+	reg.ObserveEndpointStatus("login", 9*time.Millisecond, 500)
+	reg.ObserveQueueWait("login", 2*time.Millisecond)
+	reg.ObserveCommit(4*time.Millisecond, false, "login")
+
+	eps := reg.EndpointsSnapshot()
+	ep := eps["login"]
+	if ep.Count != 5 {
+		t.Fatalf("expected count=5, got %d", ep.Count)
+	}
+	if ep.Errors != 1 {
+		t.Fatalf("expected only 5xx counted in errors (1), got %d", ep.Errors)
+	}
+	if ep.Status4xx[401] != 1 || ep.Status4xx[409] != 1 || ep.Status4xx[429] != 1 {
+		t.Fatalf("expected 4xx breakdown per status code, got %+v", ep.Status4xx)
+	}
+	if ep.WriterQueueWait == nil || ep.WriterQueueWait.Count != 1 {
+		t.Fatalf("expected per-endpoint writer_queue_wait, got %+v", ep.WriterQueueWait)
+	}
+	if ep.WriterCommit == nil || ep.WriterCommit.Count != 1 {
+		t.Fatalf("expected per-endpoint writer_commit, got %+v", ep.WriterCommit)
+	}
+}

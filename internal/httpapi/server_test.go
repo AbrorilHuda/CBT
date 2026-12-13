@@ -384,6 +384,15 @@ func TestStartExamGzipAndMediaCache(t *testing.T) {
 		t.Fatalf("SECURITY VIOLATION: gzipped response contains 'kunci'")
 	}
 
+	// Small response (< 1 KB) like /healthz MUST NOT be gzipped even with Accept-Encoding: gzip (B4)
+	hReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	hReq.Header.Set("Accept-Encoding", "gzip")
+	hRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(hRec, hReq)
+	if hRec.Code != http.StatusOK || hRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("expected small <1KB response to skip gzip, got status=%d enc=%q", hRec.Code, hRec.Header().Get("Content-Encoding"))
+	}
+
 	// Media static file with Cache-Control header
 	mReq := httptest.NewRequest(http.MethodGet, "/media/soal-01.webp", nil)
 	mRec := httptest.NewRecorder()
@@ -618,10 +627,10 @@ func TestDebugStatsEndpoint(t *testing.T) {
 	}
 
 	var body struct {
-		ActiveSessions int64                                `json:"active_sessions"`
-		SQLiteSync     string                               `json:"sqlite_sync"`
-		Writer         store.WriterStats                    `json:"writer"`
-		Endpoints      map[string]metrics.HistogramSnapshot `json:"endpoints"`
+		ActiveSessions int64                               `json:"active_sessions"`
+		SQLiteSync     string                              `json:"sqlite_sync"`
+		Writer         store.WriterStats                   `json:"writer"`
+		Endpoints      map[string]metrics.EndpointSnapshot `json:"endpoints"`
 		Memory         struct {
 			AllocMB    float64 `json:"alloc_mb"`
 			SysMB      float64 `json:"sys_mb"`
@@ -645,6 +654,9 @@ func TestDebugStatsEndpoint(t *testing.T) {
 	}
 	if body.Endpoints["login"].Count == 0 || body.Endpoints["start"].Count == 0 {
 		t.Fatalf("expected endpoint histograms for login/start, got %+v", body.Endpoints)
+	}
+	if body.Endpoints["login"].WriterQueueWait == nil || body.Endpoints["login"].WriterCommit == nil {
+		t.Fatalf("expected per-endpoint writer histograms on login, got %+v", body.Endpoints["login"])
 	}
 	if body.Memory.SysMB <= 0 || body.Memory.Goroutines <= 0 {
 		t.Fatalf("expected positive memory/goroutines, got %+v", body.Memory)

@@ -41,6 +41,7 @@ type writeReq struct {
 	fn         func(tx *sql.Tx) error
 	done       chan error
 	enqueuedAt time.Time
+	endpoint   string
 }
 
 // BatchWriter serializes all SQLite writes through a single goroutine using adaptive group commit:
@@ -98,6 +99,7 @@ func (w *BatchWriter) Enqueue(ctx context.Context, fn func(tx *sql.Tx) error) er
 		fn:         fn,
 		done:       make(chan error, 1),
 		enqueuedAt: time.Now(),
+		endpoint:   metrics.EndpointFromContext(ctx),
 	}
 
 	w.mu.RLock()
@@ -238,9 +240,13 @@ func (w *BatchWriter) flush(batch []writeReq) {
 	}
 
 	flushStart := time.Now()
-	if w.metrics != nil {
-		for _, req := range batch {
-			w.metrics.ObserveQueueWait(flushStart.Sub(req.enqueuedAt))
+	endpoints := make([]string, 0, len(batch))
+	for _, req := range batch {
+		if req.endpoint != "" {
+			endpoints = append(endpoints, req.endpoint)
+		}
+		if w.metrics != nil {
+			w.metrics.ObserveQueueWait(req.endpoint, flushStart.Sub(req.enqueuedAt))
 		}
 	}
 
@@ -248,7 +254,7 @@ func (w *BatchWriter) flush(batch []writeReq) {
 	if err != nil {
 		w.totalErrors.Add(int64(len(batch)))
 		if w.metrics != nil {
-			w.metrics.ObserveCommit(time.Since(flushStart), true)
+			w.metrics.ObserveCommit(time.Since(flushStart), true, endpoints...)
 		}
 		for _, req := range batch {
 			req.done <- err
@@ -274,7 +280,7 @@ func (w *BatchWriter) flush(batch []writeReq) {
 		_ = tx.Rollback()
 		w.totalErrors.Add(int64(len(batch)))
 		if w.metrics != nil {
-			w.metrics.ObserveCommit(time.Since(flushStart), true)
+			w.metrics.ObserveCommit(time.Since(flushStart), true, endpoints...)
 		}
 		for _, req := range batch {
 			req.done <- fatalErr
@@ -285,7 +291,7 @@ func (w *BatchWriter) flush(batch []writeReq) {
 	commitStart := time.Now()
 	commitErr := w.commitFn(tx)
 	if w.metrics != nil {
-		w.metrics.ObserveCommit(time.Since(commitStart), commitErr != nil)
+		w.metrics.ObserveCommit(time.Since(commitStart), commitErr != nil, endpoints...)
 	}
 	if commitErr != nil {
 		_ = tx.Rollback()

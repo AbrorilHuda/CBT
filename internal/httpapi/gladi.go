@@ -91,17 +91,24 @@ func (s *Server) handleGladiPack(w http.ResponseWriter, r *http.Request) {
 		writeErrorCode(w, http.StatusNotFound, "gladi_disabled", "mode gladi tidak aktif")
 		return
 	}
-	pack, err := s.examSvc.GetGladiPack(r.Context(), s.getGladiExamID())
+	wantGz := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
+	payload, isGz, err := s.examSvc.GetGladiPackEncoded(r.Context(), s.getGladiExamID(), wantGz)
 	if err != nil {
 		if errors.Is(err, exam.ErrExamNotFound) {
-			writeError(w, http.StatusNotFound, "belum ada ujian untuk gladi")
+			writeErrorCode(w, http.StatusNotFound, "exam_not_found", "belum ada ujian untuk gladi")
 			return
 		}
 		s.logger.Error("gladi pack failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	writeJSON(w, http.StatusOK, pack)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if isGz {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
 }
 
 type gladiAnswerReq struct {

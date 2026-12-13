@@ -96,6 +96,7 @@ type Service struct {
 	now            func() time.Time
 	waitingTimeout time.Duration
 	maxEssayLen    int
+	cache          *examCache
 }
 
 func NewService(st *store.Store) *Service {
@@ -104,6 +105,7 @@ func NewService(st *store.Store) *Service {
 		now:            time.Now,
 		waitingTimeout: DefaultWaitingTimeout,
 		maxEssayLen:    DefaultMaxEssayLength,
+		cache:          newExamCache(),
 	}
 }
 
@@ -123,6 +125,7 @@ func (s *Service) SetWaitingTimeout(d time.Duration) {
 func (s *Service) SetMaxEssayLen(n int) {
 	if n > 0 {
 		s.maxEssayLen = n
+		s.InvalidateExamCache(0)
 	}
 }
 
@@ -155,19 +158,13 @@ func durasiDetik(ex *store.Exam) int64 { return int64(ex.DurasiMenit) * 60 }
 
 // StartExam idempotently creates or resumes an exam session for (examID, userID).
 // A new session starts in 'menunggu_siap' (timer not running) and requires the exam window to be open.
+// Question definitions are served from the per-exam in-memory cache; only student order and answers are per-request.
 func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartResponse, error) {
-	ex, err := s.store.GetExamByID(ctx, examID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, ErrExamNotFound
-		}
-		return nil, err
-	}
-
-	questions, err := s.store.ListQuestionsByExam(ctx, examID)
+	bundle, err := s.loadExamBundle(ctx, examID)
 	if err != nil {
 		return nil, err
 	}
+	ex := &bundle.exam
 
 	sess, err := s.store.GetExamSession(ctx, examID, userID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -179,7 +176,7 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 		if nowUnix < ex.Mulai || nowUnix > ex.Selesai {
 			return nil, ErrExamNotOpen
 		}
-		order, err := ShuffleQuestions(questions)
+		order, err := ShuffleQuestions(bundle.questions)
 		if err != nil {
 			return nil, err
 		}
@@ -203,14 +200,10 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 		return nil, fmt.Errorf("unmarshal urutan_soal_json: %w", err)
 	}
 
-	qMap := make(map[int64]store.Question, len(questions))
-	for _, q := range questions {
-		qMap[q.ID] = q
-	}
 	orderedQuestions := make([]StudentQuestion, 0, len(order))
 	for _, qid := range order {
-		if q, ok := qMap[qid]; ok {
-			orderedQuestions = append(orderedQuestions, toStudentQuestion(q, s.maxEssayLen))
+		if sq, ok := bundle.studentQuestions[qid]; ok {
+			orderedQuestions = append(orderedQuestions, sq)
 		}
 	}
 
@@ -295,44 +288,41 @@ type GladiPackResponse struct {
 	Questions   []StudentQuestion `json:"questions"`
 }
 
+// GetGladiPackEncoded returns the cached pre-encoded (and optionally pre-gzipped) gladi bundle.
+func (s *Service) GetGladiPackEncoded(ctx context.Context, examID int64, wantGzip bool) (payload []byte, isGzip bool, err error) {
+	targetID := examID
+	if targetID <= 0 {
+		exams, lErr := s.store.ListExams(ctx)
+		if lErr != nil {
+			return nil, false, lErr
+		}
+		if len(exams) == 0 {
+			return nil, false, ErrExamNotFound
+		}
+		targetID = exams[0].ID
+	}
+	bundle, err := s.loadExamBundle(ctx, targetID)
+	if err != nil {
+		return nil, false, err
+	}
+	if wantGzip && len(bundle.gladiGzip) > 0 {
+		return bundle.gladiGzip, true, nil
+	}
+	return bundle.gladiPlain, false, nil
+}
+
 // GetGladiPack returns the student-safe question bundle (strictly without `kunci`)
 // matching the selected exam's question count and media payload for field rehearsal.
 func (s *Service) GetGladiPack(ctx context.Context, examID int64) (*GladiPackResponse, error) {
-	var ex *store.Exam
-	var err error
-	if examID > 0 {
-		ex, err = s.store.GetExamByID(ctx, examID)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, ErrExamNotFound
-			}
-			return nil, err
-		}
-	} else {
-		exams, lErr := s.store.ListExams(ctx)
-		if lErr != nil {
-			return nil, lErr
-		}
-		if len(exams) == 0 {
-			return nil, ErrExamNotFound
-		}
-		ex = &exams[0]
-	}
-
-	questions, err := s.store.ListQuestionsByExam(ctx, ex.ID)
+	plain, _, err := s.GetGladiPackEncoded(ctx, examID, false)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]StudentQuestion, 0, len(questions))
-	for _, q := range questions {
-		out = append(out, toStudentQuestion(q, s.maxEssayLen))
+	var out GladiPackResponse
+	if err := json.Unmarshal(plain, &out); err != nil {
+		return nil, err
 	}
-	return &GladiPackResponse{
-		ExamID:      ex.ID,
-		Judul:       ex.Judul,
-		DurasiDetik: durasiDetik(ex),
-		Questions:   out,
-	}, nil
+	return &out, nil
 }
 
 // GladiDurasiDetik returns the duration (seconds) of the exam used for the rehearsal, so /api/gladi/ready can

@@ -182,9 +182,10 @@ func (s *Server) instrument(endpoint string, next http.Handler) http.Handler {
 		s.metrics.IncInflight()
 		defer s.metrics.DecInflight()
 
+		r = r.WithContext(metrics.WithEndpoint(r.Context(), endpoint))
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		s.metrics.ObserveEndpoint(endpoint, time.Since(start), rec.status >= 400)
+		s.metrics.ObserveEndpointStatus(endpoint, time.Since(start), rec.status)
 	})
 }
 
@@ -380,6 +381,7 @@ func (s *Server) handleProktorExamToken(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	s.examSvc.InvalidateExamCache(examID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"exam_id":      examID,
 		"token_active": req.Active,

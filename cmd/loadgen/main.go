@@ -308,9 +308,9 @@ func main() {
 	}
 }
 
-func printEndpointTable(title string, eps map[string]metrics.HistogramSnapshot) {
+func printEndpointTable(title string, eps map[string]metrics.EndpointSnapshot) {
 	fmt.Printf("\n--- Histogram %s ---\n", title)
-	fmt.Printf("%-14s %8s %7s %9s %9s %9s %9s\n", "Endpoint", "Count", "Err", "p50(ms)", "p95(ms)", "p99(ms)", "max(ms)")
+	fmt.Printf("%-14s %8s %6s %9s %9s %9s %9s %10s %10s\n", "Endpoint", "Count", "5xx", "p50(ms)", "p95(ms)", "p99(ms)", "max(ms)", "qwait95", "commit95")
 	keys := make([]string, 0, len(eps))
 	for k := range eps {
 		keys = append(keys, k)
@@ -321,7 +321,14 @@ func printEndpointTable(title string, eps map[string]metrics.HistogramSnapshot) 
 		if h.Count == 0 {
 			continue
 		}
-		fmt.Printf("%-14s %8d %7d %9.2f %9.2f %9.2f %9.2f\n", k, h.Count, h.Errors, h.P50Ms, h.P95Ms, h.P99Ms, h.MaxMs)
+		qw, cm := "-", "-"
+		if h.WriterQueueWait != nil {
+			qw = fmt.Sprintf("%.2fms", h.WriterQueueWait.P95Ms)
+		}
+		if h.WriterCommit != nil {
+			cm = fmt.Sprintf("%.2fms", h.WriterCommit.P95Ms)
+		}
+		fmt.Printf("%-14s %8d %6d %9.2f %9.2f %9.2f %9.2f %10s %10s\n", k, h.Count, h.Errors, h.P50Ms, h.P95Ms, h.P99Ms, h.MaxMs, qw, cm)
 	}
 }
 
@@ -355,7 +362,7 @@ func printServerStats(baseURL string) {
 			QueueWait    metrics.HistogramSnapshot `json:"queue_wait"`
 			CommitDur    metrics.HistogramSnapshot `json:"commit_duration"`
 		} `json:"writer"`
-		Endpoints map[string]metrics.HistogramSnapshot `json:"endpoints"`
+		Endpoints map[string]metrics.EndpointSnapshot `json:"endpoints"`
 		Memory    struct {
 			SysMB      float64 `json:"sys_mb"`
 			AllocMB    float64 `json:"alloc_mb"`
