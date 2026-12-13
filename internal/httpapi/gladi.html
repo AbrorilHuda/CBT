@@ -114,7 +114,9 @@
       totalBytes += packBuf.byteLength;
       const pack = JSON.parse(new TextDecoder().decode(packBuf));
       const questions = pack.questions || [];
-      const mediaFiles = questions.map(q => q.media).filter(Boolean);
+      const mediaFiles = Array.isArray(pack.media_manifest) && pack.media_manifest.length > 0
+        ? pack.media_manifest.map(m => m.name).filter(Boolean)
+        : questions.map(q => q.media).filter(Boolean);
 
       for (let i = 0; i < mediaFiles.length; i++) {
         bar.style.width = Math.round(10 + (45 * (i + 1) / Math.max(1, mediaFiles.length))) + '%';

@@ -76,8 +76,9 @@ export default function (data) {
   );
   if (!check(readyRes, { 'ready status 200': (r) => r && r.status === 200 })) {
     return;
-  }  const questions = (startData.questions || []).slice(0, 5);
-  const answers = questions.map((q) => ({ question_id: q.id, jawaban: 'A' }));
+  }
+  const questions = (startData.questions || []).slice(0, 5);
+  const answers = questions.map((q) => ({ question_id: q.id, jawaban: 'A', seq: 1 }));
   if (answers.length > 0) {
     const saveRes = requestWithRetry(
       'PUT',

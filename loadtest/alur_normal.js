@@ -101,15 +101,16 @@ export default function () {
     return;
   }
 
-  // 3. Unduh media soal
+  // 3. Unduh media soal (gunakan media_manifest jika tersedia agar mencakup gambar inline & opsi)
   if (FETCH_MEDIA) {
-    for (let i = 0; i < questions.length; i++) {
-      if (questions[i].media) {
-        const mRes = requestWithRetry('GET', `${BASE_URL}/media/${questions[i].media}`, null, {
-          tags: { endpoint: 'media' },
-        });
-        check(mRes, { 'media status 200': (r) => r && r.status === 200 });
-      }
+    const manifest = Array.isArray(startData.media_manifest) && startData.media_manifest.length > 0
+      ? startData.media_manifest.map((m) => m.name)
+      : questions.map((q) => q.media).filter(Boolean);
+    for (let i = 0; i < manifest.length; i++) {
+      const mRes = requestWithRetry('GET', `${BASE_URL}/media/${manifest[i]}`, null, {
+        tags: { endpoint: 'media' },
+      });
+      check(mRes, { 'media status 200': (r) => r && r.status === 200 });
     }
   }
 
@@ -118,10 +119,12 @@ export default function () {
   const thinkMax = STRESS ? 1.5 : 7.0;
   let lastHeartbeat = Date.now();
 
+  const seqByQuestion = {};
   for (let i = 0; i < questions.length; i++) {
     sleep(randomBetween(thinkMin, thinkMax));
 
     const q = questions[i];
+    seqByQuestion[q.id] = (seqByQuestion[q.id] || 0) + 1;
     const jawaban = q.tipe === 'esai'
       ? `Jawaban esai uji untuk soal ${q.id}: penjelasan ringkas konsep utama.`
       : CHOICES[Math.floor(Math.random() * CHOICES.length)];
@@ -129,7 +132,7 @@ export default function () {
     const ansRes = requestWithRetry(
       'PUT',
       `${BASE_URL}/api/sessions/${sessionID}/answers`,
-      JSON.stringify({ answers: [{ question_id: q.id, jawaban: jawaban }] }),
+      JSON.stringify({ answers: [{ question_id: q.id, jawaban: jawaban, seq: seqByQuestion[q.id] }] }),
       { headers: jsonHeaders, tags: { endpoint: 'save_answer' } }
     );
     check(ansRes, {

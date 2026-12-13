@@ -1,16 +1,28 @@
 openapi: 3.1.0
 info:
   title: CAT Offline Sekolah API
-  version: 0.3.0
+  version: 0.4.0
   description: |
     Kontrak HTTP JSON untuk aplikasi ujian CAT sekolah 100% offline (Go + SQLite).
     Dokumen ini menjadi acuan tunggal pengembangan frontend murid (React + Vite) dan klien Mode Gladi.
 
-    ### Autentikasi & Keamanan
-    - Login mengeluarkan cookie sesi opaque `cat_session` (`HttpOnly`, `SameSite=Strict` pada Tahap 6, `Path=/`).
-    - Semua permintaan mutasi (`POST`, `PUT`, `PATCH`, `DELETE`) dari frontend wajib menyertakan header kustom
+    ### Autentikasi, CSRF & Pemulihan Sesi
+    - Login mengeluarkan cookie sesi opaque `cat_session` (`HttpOnly`, `SameSite=Strict`, `Path=/`).
+    - Semua permintaan mutasi (`POST`, `PUT`, `PATCH`, `DELETE`) ke `/api/*` wajib menyertakan header kustom
       `X-CAT-Client: web` (atau nilai non-kosong lain) sebagai perlindungan CSRF tambahan.
     - Kolom kunci jawaban (`kunci`) **tidak pernah** dikirim ke endpoint murid maupun gladi.
+    - Jika server mengembalikan `401` dengan `code=session_replaced` (sesi diambil alih login baru) atau
+      `code=session_released` (sesi dilepas proktor): **klien TIDAK BOLEH membuang antrean jawaban lokal**.
+      Tampilkan dialog login ulang dengan `device_id` yang sama; setelah login berhasil, panggil `/api/me` atau
+      `/start` lalu kirim ulang antrean jawaban yang belum tersinkronisasi (server menanganinya secara idempotent via `seq`).
+
+    ### Format Konten Soal & Allowlist HTML
+    - Field `isi`, `opsi[].teks`, dan `exam.aturan` berisi subset HTML yang sudah disanitasi di server dengan allowlist ketat (`bluemonday`):
+      - Tag diizinkan: `p`, `br`, `strong`, `em`, `u`, `sub`, `sup`, `ul`, `ol`, `li`, `table`, `thead`, `tbody`, `tr`, `th`, `td`, `img`.
+      - Atribut diizinkan: `img[src]` **hanya** path relatif `/media/...` (tanpa skema eksternal/javascript/data dan tanpa `..`), `img[alt]`, `img[width]`/`img[height]` (digit), `th[colspan|rowspan]`, `td[colspan|rowspan]`.
+      - Rumus matematika ditulis menggunakan pembatas TeX inline `\(...\)` dan display `\[...\]` di dalam teks (dirender di frontend menggunakan KaTeX offline).
+    - **Tipe soal tak dikenal**: Jika klien menerima `question.tipe` yang belum dikenalnya, klien **wajib menampilkan pesan fallback**
+      yang aman (mis. "Tipe soal ini belum didukung oleh versi aplikasi Anda") dan tetap mengizinkan navigasi ke soal lain — **jangan crash**.
 
     ### Format Error Seragam
     Seluruh respons non-2xx API mengembalikan JSON dengan bentuk seragam:
@@ -46,9 +58,10 @@ components:
         code:
           type: string
           description: |
-            Kode stabil: `bad_request`, `unauthorized`, `forbidden`, `not_found`, `invalid_credentials`,
-            `needs_release`, `rate_limited`, `exam_not_found`, `exam_not_open`, `session_not_found`,
-            `session_not_ready`, `session_closed`, `answer_too_long`, `gladi_disabled`,
+            Kode stabil: `bad_request`, `unauthorized`, `session_replaced`, `session_released`,
+            `forbidden`, `not_found`, `invalid_credentials`, `needs_release`, `rate_limited`,
+            `exam_not_found`, `exam_not_open`, `session_not_found`, `session_not_ready`,
+            `session_closed`, `answer_too_long`, `invalid_seq`, `gladi_disabled`,
             `csrf_header_required`, `admin_cidr_denied`, `setup_completed`, `internal_error`.
           example: session_not_ready
         error:
@@ -91,6 +104,42 @@ components:
         nis: { type: string, example: "admin" }
         password: { type: string, format: password }
         device_id: { type: string, example: "proktor-browser" }
+    ExamInfo:
+      type: object
+      description: Informasi ringkas ujian untuk layar instruksi sebelum memulai soal.
+      required: [id, judul, durasi_detik, aturan, mulai, selesai]
+      properties:
+        id: { type: integer, format: int64, example: 1 }
+        judul: { type: string, example: "Ujian Simulasi CAT Sekolah" }
+        durasi_detik: { type: integer, format: int64, example: 5400 }
+        aturan:
+          type: string
+          description: Teks/HTML subset aturan ujian yang telah disanitasi server.
+          example: "<p><strong>Petunjuk:</strong> Kerjakan dengan jujur.</p>"
+        mulai: { type: integer, format: int64, description: "Timestamp Unix pembukaan jendela ujian." }
+        selesai: { type: integer, format: int64, description: "Timestamp Unix penutupan jendela ujian." }
+    MeSessionSummary:
+      type: object
+      required: [session_id, status, started_at, deadline_at, remaining_seconds]
+      properties:
+        session_id: { type: integer, format: int64, example: 1 }
+        status:
+          type: string
+          enum: [menunggu_siap, berjalan, selesai, menunggu_koreksi]
+        started_at: { type: ["integer", "null"], format: int64 }
+        deadline_at: { type: ["integer", "null"], format: int64 }
+        remaining_seconds: { type: integer, format: int64, example: 5120 }
+    MeResponse:
+      type: object
+      required: [user, server_time]
+      properties:
+        user: { $ref: '#/components/schemas/UserSummary' }
+        exam_id: { type: integer, format: int64, example: 1 }
+        exam: { $ref: '#/components/schemas/ExamInfo' }
+        session:
+          $ref: '#/components/schemas/MeSessionSummary'
+          description: Hadir apabila murid sudah memiliki sesi ujian untuk `exam_id` aktif.
+        server_time: { type: integer, format: int64, example: 1797150000 }
     LoginResponse:
       type: object
       required: [user]
@@ -101,23 +150,47 @@ components:
           format: int64
           description: ID ujian yang cocok dengan `token_ujian` (hadir pada login murid).
           example: 1
+        exam:
+          $ref: '#/components/schemas/ExamInfo'
+          description: Metadata ujian untuk layar instruksi (hadir pada login murid).
+    MediaManifestItem:
+      type: object
+      required: [name, bytes]
+      properties:
+        name:
+          type: string
+          description: Nama relatif berkas di bawah `/media/{name}`.
+          example: "soal-04.webp"
+        bytes:
+          type: integer
+          format: int64
+          description: Ukuran berkas dalam byte (untuk indikator progres unduh paket).
+          example: 145200
     QuestionOption:
       type: object
       required: [kode, teks]
       properties:
         kode: { type: string, example: "A" }
-        teks: { type: string, example: "Pilihan A untuk soal 1" }
+        teks:
+          type: string
+          description: HTML subset tersanitasi (boleh memuat rumus TeX dan `<img src="/media/...">`).
+          example: "<p>Pilihan A untuk soal 1</p>"
     StudentQuestion:
       type: object
-      description: Representasi soal untuk murid. TIDAK PERNAH memuat kolom `kunci`.
+      description: |
+        Representasi soal untuk murid. TIDAK PERNAH memuat kolom `kunci`.
+        Bila klien menemukan nilai `tipe` di luar daftar yang dikenal, tampilkan pesan fallback aman tanpa crash.
       required: [id, tipe, isi, poin]
       properties:
         id: { type: integer, format: int64, example: 1 }
         tipe:
           type: string
-          enum: [pilihan_ganda, esai, benar_salah, pilihan_ganda_kompleks, isian_singkat]
+          description: Nilai saat ini `pilihan_ganda` dan `esai`; nilai lain disiapkan untuk pengembangan dan harus ditangani dengan fallback bila klien belum mendukungnya.
           example: pilihan_ganda
-        isi: { type: string, example: "Perhatikan informasi berikut dan pilihlah jawaban paling tepat." }
+        isi:
+          type: string
+          description: HTML subset tersanitasi sesuai allowlist (termasuk tabel, `sub`/`sup`, `<img src="/media/...">`, dan rumus TeX `\(...\)` / `\[...\]`).
+          example: "<p>Hitung nilai \\(2x^2 + 1\\) untuk \\(x = 3\\).</p>"
         opsi:
           type: array
           description: Hadir untuk soal berpilihan (`pilihan_ganda`), dihilangkan untuk `esai`.
@@ -129,7 +202,7 @@ components:
           example: "wacana-1"
         media:
           type: string
-          description: Nama berkas gambar di bawah `/media/{media}` bila soal memiliki media.
+          description: Nama berkas gambar utama di bawah `/media/{media}` bila soal memiliki media terpisah.
           example: "soal-04.webp"
         max_length:
           type: integer
@@ -137,13 +210,33 @@ components:
           example: 5000
     SavedAnswer:
       type: object
-      required: [question_id, jawaban]
+      required: [question_id, jawaban, seq]
       properties:
         question_id: { type: integer, format: int64, example: 1 }
         jawaban: { type: string, example: "A" }
+        seq:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Nomor urut monoton (>= 1) per soal dari klien. Server hanya menerapkan perubahan jika `seq > seq tersimpan`; `seq <= tersimpan` diabaikan secara idempotent tanpa error.
+          example: 1
+    AnswerApplyResult:
+      type: object
+      required: [question_id, applied, seq]
+      properties:
+        question_id: { type: integer, format: int64, example: 1 }
+        applied:
+          type: boolean
+          description: "`true` jika jawaban baru diterapkan (`seq` lebih besar); `false` jika diabaikan karena `seq` lama/duplikat."
+          example: true
+        seq:
+          type: integer
+          format: int64
+          description: Nilai `seq` tertinggi yang kini tersimpan di server untuk soal tersebut.
+          example: 1
     StartResponse:
       type: object
-      required: [session_id, exam_id, judul, status, durasi_detik, started_at, deadline_at, remaining_seconds, urutan_soal, questions, answers]
+      required: [session_id, exam_id, judul, status, durasi_detik, started_at, deadline_at, remaining_seconds, urutan_soal, questions, media_manifest, answers]
       properties:
         session_id: { type: integer, format: int64, example: 1 }
         exam_id: { type: integer, format: int64, example: 1 }
@@ -168,13 +261,19 @@ components:
           example: 5400
         urutan_soal:
           type: array
+          description: Daftar ID soal sesuai urutan murid (HANYA untuk referensi; `questions` sudah diurutkan).
           items: { type: integer, format: int64 }
         questions:
           type: array
+          description: Daftar soal yang **SUDAH dalam urutan acak milik murid**; klien tidak perlu mengurutkan ulang berdasarkan `urutan_soal`.
           items: { $ref: '#/components/schemas/StudentQuestion' }
+        media_manifest:
+          type: array
+          description: Daftar lengkap seluruh berkas media paket (kolom `media`, gambar inline di `isi`, dan gambar di `opsi[].teks`) beserta ukuran byte-nya untuk pra-unduh sebelum memanggil `/ready`.
+          items: { $ref: '#/components/schemas/MediaManifestItem' }
         answers:
           type: array
-          description: Jawaban yang sudah tersimpan (untuk resume).
+          description: Jawaban yang sudah tersimpan beserta `seq` terakhir masing-masing soal (untuk resume).
           items: { $ref: '#/components/schemas/SavedAnswer' }
     ReadyResponse:
       type: object
@@ -200,10 +299,23 @@ components:
           items: { $ref: '#/components/schemas/SavedAnswer' }
     SaveAnswersResponse:
       type: object
-      required: [saved, remaining_seconds]
+      required: [saved, results, remaining_seconds]
       properties:
-        saved: { type: integer, example: 1 }
+        saved:
+          type: integer
+          description: Jumlah jawaban yang benar-benar diterapkan (`applied=true`).
+          example: 1
+        results:
+          type: array
+          items: { $ref: '#/components/schemas/AnswerApplyResult' }
         remaining_seconds: { type: integer, format: int64, example: 5120 }
+    SubmitRequest:
+      type: object
+      description: Body opsional pada `/submit` untuk menyimpan sisa jawaban terakhir secara atomik sebelum koreksi.
+      properties:
+        answers:
+          type: array
+          items: { $ref: '#/components/schemas/SavedAnswer' }
     HeartbeatResponse:
       type: object
       required: [remaining_seconds, status, server_time]
@@ -228,9 +340,13 @@ components:
           example: 75
         needs_manual_grading: { type: boolean, example: true }
         remaining_seconds: { type: integer, format: int64, example: 0 }
+        results:
+          type: array
+          description: Hadir bila request `/submit` menyertakan body `answers` untuk penyimpanan atomik.
+          items: { $ref: '#/components/schemas/AnswerApplyResult' }
     GladiPackResponse:
       type: object
-      required: [exam_id, judul, durasi_detik, questions]
+      required: [exam_id, judul, durasi_detik, questions, media_manifest]
       properties:
         exam_id: { type: integer, format: int64, example: 1 }
         judul: { type: string, example: "Ujian Simulasi CAT Sekolah" }
@@ -238,6 +354,9 @@ components:
         questions:
           type: array
           items: { $ref: '#/components/schemas/StudentQuestion' }
+        media_manifest:
+          type: array
+          items: { $ref: '#/components/schemas/MediaManifestItem' }
     GladiReportRequest:
       type: object
       required: [device_id, download_ms, download_bytes, save_p50_ms, save_p95_ms, retries, failures]
@@ -312,6 +431,46 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/RateLimitError' }
+
+  /api/me:
+    get:
+      summary: Ambil identitas pengguna, info ujian untuk layar instruksi, dan ringkasan sesi ujian bila sudah ada
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: Informasi sesi login dan ujian aktif
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MeResponse' }
+        '401':
+          description: |
+            Belum login (`unauthorized`), sesi diambil alih (`session_replaced`), atau sesi dilepas proktor (`session_released`).
+            Pada `session_replaced`/`session_released`, klien mempertahankan antrean jawaban lokal lalu login ulang dengan `device_id` sama.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/logout:
+    post:
+      summary: Akhiri sesi login aktif dan hapus cookie `cat_session`
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/csrfHeader'
+      responses:
+        '200':
+          description: Logout berhasil
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [logged_out]
+                properties:
+                  logged_out: { type: boolean, example: true }
+        '401':
+          description: Belum login (`unauthorized`, `session_replaced`, atau `session_released`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
 
   /api/exams/{id}/start:
     post:
@@ -399,12 +558,12 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/SaveAnswersResponse' }
         '400':
-          description: Body tidak valid (`bad_request`) atau teks esai melebihi batas (`answer_too_long`)
+          description: Body tidak valid (`bad_request`), `seq < 1` (`invalid_seq`), atau teks esai melebihi batas (`answer_too_long`)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '401':
-          description: Belum login
+          description: Belum login (`unauthorized`), digantikan login baru (`session_replaced`), atau dilepas proktor (`session_released`)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -458,7 +617,10 @@ paths:
 
   /api/sessions/{id}/submit:
     post:
-      summary: Kumpulkan ujian secara idempotent dan hitung skor otomatis
+      summary: Kumpulkan ujian secara idempotent (opsional menyimpan sisa jawaban terakhir secara atomik sebelum koreksi)
+      description: |
+        Dapat dipanggil dengan body kosong atau dengan `{"answers":[...]}` yang akan disimpan dalam transaksi SQLite
+        yang sama sebelum perhitungan skor (memakai aturan `seq` yang sama). Auto-submit server pada saat deadline tetap berjalan.
       security: [{ sessionCookie: [] }]
       parameters:
         - name: id
@@ -466,14 +628,24 @@ paths:
           required: true
           schema: { type: integer, format: int64 }
         - $ref: '#/components/parameters/csrfHeader'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubmitRequest' }
       responses:
         '200':
           description: Ujian selesai atau menunggu koreksi esai
           content:
             application/json:
               schema: { $ref: '#/components/schemas/SubmitResponse' }
+        '400':
+          description: Body tidak valid (`bad_request`), `seq < 1` (`invalid_seq`), atau esai melebihi batas (`answer_too_long`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '401':
-          description: Belum login
+          description: Belum login (`unauthorized`, `session_replaced`, atau `session_released`)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }

@@ -1,72 +1,63 @@
-# STATUS — Audit Iterasi 2 (dibuat di awal Iterasi 3, Tahap 0)
+# STATUS — Audit Backend CAT Offline (Iterasi 2, 3, dan 3b)
 
-Tanggal audit: 2026-12-13. Audit ini **tidak mengubah kode**; semua bukti di bawah dijalankan ulang pada hari audit.
+Pembaruan terakhir: 2026-12-13 (selesai Iterasi 3b). Semua klaim di bawah mengacu pada berkas dan eksekusi nyata di laptop lokal Windows (i5-6300U 2C/4T, 8 GB RAM, SSD, loopback).
 
-## Bukti eksekusi
+## Bukti eksekusi terkini
 
 | Pemeriksaan | Hasil |
 | --- | --- |
 | `go vet ./...` | lulus (exit 0) |
-| `go test -count=1 ./...` | lulus (exit 0): `auth`, `exam`, `httpapi` (11 tes), `metrics`, `store` (5 tes) |
-| `go test -race ./...` | **BELUM dijalankan.** Tidak ada `gcc` di mesin Windows ini (`where gcc` kosong), sedangkan `-race` butuh CGO. |
-| Workflow `.github/workflows/ci.yml` (Linux, `-race`) | **Ada tetapi belum pernah dieksekusi**: repo tidak punya remote, jadi tidak ada bukti ia lulus. |
-| `cat-crashcheck` ulang (200 → 100 klien, kill 3 dtk) | `sync=full`: 652 ack, 0 hilang. `sync=normal`: 599 ack, 0 hilang. (Pertama kali dijalankan setelah login PIN diperkenalkan; sebelumnya hanya dikompilasi.) |
-| k6 `lonjakan_mulai.js`, DB bersih, 100 VU, `STAGGER_SEC=0` | lulus: 0% gagal, 0 `giveup`, login p95 82.6 ms, start p95 208.7 ms |
+| `go test -count=1 ./...` | lulus (exit 0) di 7 paket uji (`cmd/server`, `internal/auth`, `internal/exam`, `internal/httpapi`, `internal/metrics`, `internal/store`, `internal/web`) |
+| `go test -race ./...` | **BELUM dijalankan di mesin lokal.** Tidak ada `gcc`/MinGW di Windows ini, sedangkan `-race` memerlukan CGO. |
+| Workflow `.github/workflows/ci.yml` (Linux, `-race`) | **Siap dijalankan** (trigger `push`, `pull_request`, `workflow_dispatch` aktif; panduan pasang ke GitHub ada di `README.md`), namun **belum pernah tereksekusi di GitHub** karena repo lokal belum dihubungkan ke remote GitHub. |
+| Burst 1000 klien `stagger=0` pasca-B4 (`sync=full`, afinitas `srv=0xC/High`, tester `0x3/BelowNormal`) | `cat-loadgen`: 0 retry, 0 gagal, puncak RAM **86.5 MB** (turun dari ~916 MB), server `login` p95 319.63 ms, `start` p95 693.07 ms, `ready` p95 561.09 ms. `k6 lonjakan_mulai`: 0 retry, 0 gagal, puncak RAM **74.9 MB**, server `login` p95 128.85 ms, `start` p95 332.80 ms, `ready` p95 101.35 ms — **tetapi threshold sisi klien k6 `login p95 < 500 ms` GAGAL (1.44 s)** akibat perebutan CPU satu laptop 2C/4T (lihat `RESULTS.md`). |
+| Uji fisik HP lewat WiFi sekolah/rumah | **BELUM DIBUKTIKAN** dari perangkat fisik; seluruh uji otomatis berjalan di loopback/`httptest`. |
 
-## Pemetaan butir Iterasi 2
+## Status Bug Audit Iterasi 2 (B1–B11)
 
-| # | Butir | Status | Bukti / catatan |
+| ID | Tingkat | Ringkasan Temuan Awal | Status Terkini (Iterasi 3b) | Bukti |
+| --- | --- | --- | --- | --- |
+| B1 | **Tinggi** | `migrations/001_init.sql` sempat diedit di tempat (menambah `'proktor'` ke `CHECK`). | **SELESAI** | `migrations/001_init.sql` dikembalikan ke bentuk asli iterasi 1; `migrations/006_drop_evolving_checks.sql` membangun ulang tabel tanpa `CHECK` yang mudah usang + validasi di Go (`internal/store/models.go`); dibuktikan dengan fixture DB iterasi 1 `internal/store/testdata/iter1_snapshot.db` di `TestMigrateFromIter1SnapshotFixture`. |
+| B2 | Sedang | Toggle gladi hanya di memori; `PUT /api/gladi/answer` menulis 1 baris `app_settings`. | **DICATAT (BELUM DIUBAH)** | Tetap dicatat sebagai batasan mode gladi saat ini (tidak termasuk daftar ubah Iterasi 3b). |
+| B3 | Sedang | `cat-seed -hmac-secret` tidak menyimpan override ke DB sehingga PIN bisa patah setelah restart. | **SELESAI** | Flag `-hmac-secret` dihapus dari `cmd/seed/main.go`; secret selalu dibuat sekali dan disimpan di DB (`app_settings`) lalu ikut backup `VACUUM INTO`. Dibuktikan di `TestPINSecretValidAfterRestartAndBackupRestore`. |
+| B4 | Sedang | Gzip middleware mengalokasi ~800 KB/permintaan serentak (puncak ~916 MB pada 1000 klien) dan paket soal di-encode berulang. | **SELESAI** | `internal/httpapi/gzip.go` memakai `sync.Pool` + `gzip.BestSpeed`, lewati respons `< 1 KB` dan tipe terkompresi; `internal/exam/cache.go` men-cache paket soal & gladi per ujian dengan `InvalidateExamCache`. Puncak RAM burst 1000 klien turun dari ~916 MB menjadi **74.9–86.5 MB**. |
+| B5 | Sedang | Perbandingan Iterasi 1 (klien k6) vs Iterasi 2 (server) di `RESULTS.md` tidak setara. | **SELESAI (DIKOREKSI)** | Catatan koreksi ditambahkan di `RESULTS.md` tanpa mengubah angka historis. |
+| B6 | Sedang | Burst 1000 klien `stagger=0` sebelumnya gagal target `login p95 < 500 ms` (974 ms) dan jalur retry belum terpicu. | **SEBAGIAN** | Pasca-B4, p95 **sisi server** untuk `login` turun di bawah 500 ms (`loadgen` 319.63 ms, `k6` 128.85 ms), namun p95 **sisi klien** pada 1 laptop masih gagal (`loadgen` 989.98 ms, `k6` 1.44 s) dan jalur retry masih 0 kali terpicu sehingga perilaku saat koneksi penuh/5xx belum terbukti pada uji nyata. |
+| B7 | Rendah | Histogram error menghitung semua status `>= 400`. | **SELESAI** | `internal/metrics/metrics.go`: `errors` hanya menghitung `5xx`; `status_4xx` dilaporkan terpisah per kode status. Diuji di `TestRegistryStatusSplitAndPerEndpointWriterMetrics`. |
+| B8 | Rendah | `last_seen` hanya diperbarui heartbeat dengan 1 transaksi per heartbeat. | **SELESAI** | Diperbaiki di Iterasi 3 Tahap 3 (`internal/store/heartbeat.go`): disimpan di memori + flush berkala tiap 15 dtk dalam 1 transaksi + flush saat shutdown. |
+| B9 | Rendah | Cookie `SameSite=Lax`, belum ada CSRF/pembatasan CIDR panel. | **SELESAI** | Diperbaiki di Iterasi 3 Tahap 6 (`SameSite=Strict`, header wajib `X-CAT-Client`, allowlist `-admin-cidrs`). |
+| B10 | Rendah | Belum ada tes unit khusus untuk `cmd/seed`, `cmd/loadgen`, `cmd/crashcheck`. | **SEBAGIAN** | `cmd/seed`, `cmd/loadgen`, `cmd/crashcheck` diuji lewat smoke run end-to-end; belum ada file `*_test.go` di ketiga paket `cmd/*` tersebut. |
+| B11 | Info | Kegagalan login k6 pada DB bekas `loadgen` akibat `409 needs_release`. | **SELESAI (TERDOKUMENTASI)** | Didokumentasikan bahwa uji dengan alat berbeda wajib memakai DB baru atau release sesi. |
+
+## Pemetaan Butir Iterasi 3
+
+| Tahap | Butir | Status | Bukti |
 | --- | --- | --- | --- |
-| 1 | Group commit adaptif (blok item pertama, drain non-blocking sampai `batch-size`) | SELESAI | `internal/store/writer.go` (`loop`, `flush`); tes `TestBatchWriterIdleLowLatency`, `TestBatchWriterConcurrentWrites` |
-| 1 | Opsi `batch-linger` (default 0) | SELESAI | `cmd/server/main.go` (`-batch-linger`); tes shutdown memakai linger 5 dtk |
-| 1 | Respons setelah COMMIT; commit gagal → error ke semua; shutdown flush | SELESAI | `TestBatchWriterCommitFailureReturnsErrorToAll`, `TestBatchWriterGracefulShutdownFlushesQueue` |
-| 1 | Tes dengan `-race` | **SEBAGIAN** | Tesnya ada, tetapi tidak pernah dijalankan dengan `-race` (lihat atas) |
-| 2 | Default `synchronous=full` | SELESAI | `internal/store/store.go` (default `FULL`), `TestStoreOpenPragmasAndMigrations` memeriksa `synchronous=2` |
-| 2 | README/RESULTS: crashcheck tidak membedakan normal vs full | SELESAI | `README.md` bagian 5; `RESULTS.md` catatan Iterasi 2; dikonfirmasi ulang hari ini |
-| 3 | Histogram sisi server per endpoint (p50/p95/p99, jumlah, error) | SELESAI | `internal/metrics/metrics.go`, `/debug/stats`, `TestDebugStatsEndpoint` |
-| 3 | Per endpoint: waktu tunggu antrean writer dan durasi commit | **SEBAGIAN** | `queue_wait` dan `commit_duration` hanya **global untuk writer**, bukan per endpoint seperti spesifikasi |
-| 3 | `POST /debug/stats/reset` (loopback / header rahasia) | SELESAI | `allowDebugReset`; diuji di `TestDebugStatsEndpoint` |
-| 3 | Koneksi aktif + goroutine | SELESAI | `ConnState` di `cmd/server/main.go`; `goroutines` di `/debug/stats` |
-| 4 | k6: retry backoff + jitter, `RETRY=1`, metrik `retry_count`/`giveup_count`, `STAGGER_SEC` | SELESAI (kode) / **SEBAGIAN (bukti)** | `loadtest/lib.js`. Jalur retry **belum pernah terpicu** dalam uji nyata (0 retry di semua run), jadi perilaku saat 5xx/refused belum terbukti |
-| 4 | k6 skenario `STAGGER_SEC=0` pada 1000 VU | **BELUM** | Hanya `loadgen` yang dijalankan pada 1000 klien; k6 baru dicoba 100 VU |
-| 4 | `cmd/loadgen` (Go) dengan opsi sama + ringkasan p50/p95/p99 + retry/error | SELESAI | `cmd/loadgen/main.go`; tanpa tes unit otomatis |
-| 4 | README: panduan afinitas/prioritas satu laptop | SELESAI | `README.md` bagian 4 |
-| 5 | PIN 8 karakter tanpa 0/O/1/I/l, HMAC-SHA256, constant-time, bukan bcrypt | SELESAI | `auth.GenerateUnambiguousCode`, `ComputePinHMAC`; `TestGenerateUnambiguousCode`, `TestStudentPINRequiredAndDeviceTakeoverPolicy` |
-| 5 | Secret dibuat saat inisialisasi, disimpan di DB/config | SELESAI, ada bug (B3) | `Store.EnsureHMACSecret` |
-| 5 | Login `{nis, pin, token_ujian, device_id}` + pintu token aktif/nonaktif lewat endpoint | SELESAI | `POST /api/proktor/exams/{id}/token`; `TestProktorExamTokenToggleAndLoginRateLimit` |
-| 5 | Rate limit per NIS dan per IP (5 gagal → 60 dtk) | SELESAI | `internal/auth/ratelimit.go`; `TestLoginRateLimiter`, uji HTTP 429 + `Retry-After` |
-| 5 | Takeover: device sama menggantikan; device lain ditolak 409 `needs_release` selama aktif ≤ 90 dtk; boleh setelah senyap | SELESAI | `Store.ReplaceAuthSessionWithPolicy`; `TestStudentPINRequiredAndDeviceTakeoverPolicy` |
-| 5 | `POST /api/proktor/users/{id}/release` | SELESAI | diuji di tes yang sama |
-| 5 | Login admin/guru/proktor bcrypt "di jalur terpisah" | **SEBAGIAN** | bcrypt dipakai, tetapi lewat endpoint `/api/login` yang sama (cabang `password`), bukan endpoint terpisah |
-| 5 | `cat-seed` menghasilkan `kartu_ujian.csv` | SELESAI | `cmd/seed/main.go`; dicoba manual (header + PIN 8 karakter) |
-| 5 | Tes: murid A tidak bisa login sebagai B, kunci tidak bocor | SELESAI | `TestStudentPINRequiredAndDeviceTakeoverPolicy`, `TestStartExamIdempotentAndNoKunciLeak` |
-| 6 | `-reset` default false; tolak jika DB berisi data | SELESAI | dicoba manual (exit 1 + pesan); belum ada tes otomatis untuk `cmd/seed` |
-| 6 | Tanpa kredensial bawaan; admin acak/`-admin-password`; `-dev` | SELESAI | `cmd/seed/main.go` |
-| 7 | Mode gladi aktif hanya dengan `-gladi` atau toggle admin | SELESAI, ada penyimpangan (B2) | `registerGladiRoutes`, `handleGladiConfig` |
-| 7 | `/gladi` satu file HTML+JS vanilla ter-embed; paket tanpa kunci; simpan+heartbeat dengan retry; laporan | SELESAI | `internal/httpapi/gladi.html`, `TestGladiModeSecurityDashboardAndQR` |
-| 7 | `POST /api/gladi/report` + tabel `gladi_reports` | SELESAI | `migrations/002_iter2.sql` |
-| 7 | `/gladi/dashboard` terproteksi, ringkasan, lampu lalu lintas configurable, hapus data | SELESAI | `gladi.go`, `gladi_dashboard.html` |
-| 7 | Cetak IP LAN saat start; QR PNG di `/qr` | SELESAI | `DetectLANIPs`; `go-qrcode` (pure Go) |
-| 7 | Dibuka dari HP lewat WiFi rumah dan laporan muncul di dashboard | **BELUM DIBUKTIKAN** | Hanya diuji dengan `httptest`; belum pernah dibuka dari perangkat fisik |
-| 8 | README: Keterbatasan uji + Klaim kapasitas yang sah | SELESAI | `README.md` bagian 7 |
-| 8 | RESULTS: riwayat iterasi 1 dipertahankan + bagian iterasi 2 | SELESAI, ada masalah (B5) | `RESULTS.md` |
+| 0 | Audit Iterasi 2 di `docs/STATUS.md` | SELESAI | `docs/STATUS.md` |
+| 1 | Timer mulai setelah `/ready` (`menunggu_siap` -> `berjalan`), idempotent, timeout `menunggu_siap`, `remaining_seconds` | SELESAI | `migrations/003_ready_flow.sql`, `internal/exam/service.go`, `TestStartReadyFlowAndWindowEnforcement` |
+| 2 | Tipe soal `pilihan_ganda` + `esai`, skor sementara `menunggu_koreksi`, kolom nilai manual, kunci tidak bocor | SELESAI | `migrations/004_question_types.sql`, `internal/store/store.go`, `TestMixedPGAndEssayGradingAndNoKeyLeak` |
+| 3 | Heartbeat ringan di memori + flush berkala + shutdown flush; takeover baca memori | SELESAI (`-race` belum di Windows) | `internal/store/heartbeat.go`, `TestHeartbeatMemoryBufferAndPeriodicFlush` |
+| 4 | Kontrak API `docs/openapi.yaml` (OpenAPI 3.1) + format error seragam + tes kontrak | SELESAI | `docs/openapi.yaml`, `internal/httpapi/openapi_test.go` |
+| 5 | Hosting frontend `internal/web` (`go:embed`), cache header, `.gz`, `build.ps1`, `-dev-proxy` | SELESAI | `internal/web/web.go`, `build.ps1`, `internal/web/web_test.go` |
+| 6 | Backup konsisten `VACUUM INTO` (pre-migrasi, terjadwal, admin endpoint, retensi) + restore test + CIDR & CSRF | SELESAI | `internal/store/backup.go`, `internal/httpapi/security.go`, `TestBackupVacuumIntoAndRestore`, `TestCSRFAndAdminCIDRProtection` |
+| 7 | Windows service (`install|uninstall|start|stop|run`), rotasi log, firewall `netsh`, wizard `/setup` | SELESAI (install service/firewall belum dijalankan dengan hak Administrator di mesin uji) | `cmd/server/service_windows.go`, `cmd/server/logrotate.go`, `internal/httpapi/setup.go`, `TestSetupWizardFlow` |
 
-## Bug dan penyimpangan yang ditemukan
+## Pemetaan Butir Iterasi 3b
 
-| ID | Tingkat | Temuan | Rencana |
+| Bagian | Butir | Status | Bukti |
 | --- | --- | --- | --- |
-| B1 | **Tinggi** | `migrations/001_init.sql` **diedit di tempat** (menambah `'proktor'` ke `CHECK(role ...)`) setelah dipakai. Migrasi dilacak per nama berkas, jadi DB yang dibuat pada iterasi 1 tidak mendapat perubahan itu dan akan menolak membuat user ber-role `proktor` (SQLite tidak bisa `ALTER` CHECK). Mengubah migrasi yang sudah terbit juga melanggar prinsip migrasi append-only. | Kembalikan 001 ke bentuk asal dan tambahkan migrasi baru yang membangun ulang tabel `users` (Tahap 1) |
-| B2 | Sedang | Toggle mode gladi (`/api/proktor/gladi/config`) hanya di memori; hilang saat restart. `PUT /api/gladi/answer` hanya menulis satu kunci `app_settings`, bukan tabel `answers`, sehingga biaya tulis gladi tidak identik dengan ujian sungguhan. | Catat di dokumentasi; pertimbangkan tabel khusus pada iterasi lain |
-| B3 | Sedang | `cat-seed -hmac-secret X` memakai X tetapi **tidak menyimpannya**. Server yang dijalankan tanpa flag yang sama akan membuat secret baru dan **semua PIN di kartu ujian gagal**. | Simpan secret override ke DB saat seed atau tolak override di seed |
-| B4 | Sedang | Gzip middleware memakai `gzip.Writer` per permintaan serentak (~800 KB tiap writer). Pada uji `spike-start` 1000 klien `stagger=0` (klien Go otomatis mengirim `Accept-Encoding: gzip`) server mencapai `sys≈916 MB`, `alloc≈769 MB`, 1208 goroutine. Masih muat di 8 GB tetapi mengancam target 1000. | Ukur ulang; batasi konkurensi gzip atau pakai level lebih rendah |
-| B5 | Sedang | Tabel "Sebelum vs Sesudah" di `RESULTS.md` membandingkan p95 **sisi klien k6** (iterasi 1) dengan p50/p95 **sisi server** (iterasi 2): bukan perbandingan setara, dan histogram menginterpolasi dalam bucket (angka perkiraan). Klaim "turun ~3x" tidak bisa dipertahankan sebagai angka pasti. | Tambahkan catatan koreksi di RESULTS tanpa mengubah angka lama; ukur ulang dengan metode sama bila perlu |
-| B6 | Sedang | Skenario burst 1000 klien `stagger=0` **gagal** target `login p95 < 500 ms` (server: 974 ms), dan retry tidak pernah terpicu. Klaim bahwa "retry+jitter cukup mengatasi lonjakan" **belum terbukti**. | Tetap dilaporkan sebagai belum terbukti |
-| B7 | Rendah | Histogram menghitung semua status ≥ 400 sebagai "error" (termasuk 401/409/429 yang sah). | Dokumentasikan |
-| B8 | Rendah | `last_seen` hanya diperbarui oleh `heartbeat` (bukan simpan jawaban), dan tiap heartbeat memicu satu tulisan DB. | Diubah di Tahap 3 (di memori + flush berkala) |
-| B9 | Rendah | Cookie sesi `SameSite=Lax`; belum ada perlindungan CSRF; endpoint proktor/admin dan `/gladi/dashboard` terbuka dari alamat mana pun di LAN (hanya login). | Tahap 6 |
-| B10 | Rendah | Tidak ada tes otomatis untuk `cmd/seed`, `cmd/loadgen`, `cmd/crashcheck`, dan skrip k6. | Tambah tes seperlunya pada tahap terkait |
-| B11 | Info | Run k6 Tahap 3 iterasi 2 sempat gagal 100% pada login. Penyebab terkuat: `loadgen` baru saja login pada DB yang sama dengan `device_id` berbeda sehingga k6 mendapat `409 needs_release` (perilaku benar). Pada DB bersih k6 lulus (lihat bukti). Commit saat itu dibuat tanpa menjelaskan hal ini. | Dicatat di sini |
-
-## Kesimpulan
-
-Fungsionalitas iterasi 2 hampir seluruhnya ada dan teruji lewat tes otomatis, namun: `-race` belum pernah dijalankan, CI belum pernah dieksekusi, jalur retry dan kapasitas 1000 klien belum terbukti, dan ada satu cacat migrasi (B1) yang harus diperbaiki sebelum DB iterasi 1/2 dipakai ulang.
+| Tahap A | B1: restore `001_init.sql`, migrasi `006_drop_evolving_checks.sql`, tes fixture DB iterasi 1 + role `proktor` | SELESAI | `migrations/006_drop_evolving_checks.sql`, `internal/store/testdata/iter1_snapshot.db`, `TestMigrateFromIter1SnapshotFixture` |
+| Tahap A | B3: hapus override `-hmac-secret` di `cmd/seed`, tes PIN valid setelah restart & restore backup | SELESAI | `cmd/seed/main.go`, `TestPINSecretValidAfterRestartAndBackupRestore` |
+| Tahap A | B4: gzip `sync.Pool` (`BestSpeed`, skip `<1KB` & tipe terkompresi) + cache paket soal per ujian + invalidasi | SELESAI | `internal/httpapi/gzip.go`, `internal/exam/cache.go`, `TestGzipMiddlewareBehavior` |
+| Tahap A | B7: statistik error hanya `5xx`; `4xx` terpisah per kode status | SELESAI | `internal/metrics/metrics.go`, `TestRegistryStatusSplitAndPerEndpointWriterMetrics` |
+| Tahap A | Instrumentasi `writer_queue_wait` dan `writer_commit` **per endpoint** (di samping global) | SELESAI | `internal/metrics/metrics.go`, `internal/store/writer.go`, `internal/httpapi/server.go` (`/debug/stats`) |
+| Tahap A | Uji ulang burst 1000 klien `stagger=0` (`loadgen` & `k6`) + laporan jujur di `RESULTS.md` | SELESAI (jujur: klien k6 gagal threshold `login p95 < 500 ms` di 1 laptop) | `RESULTS.md` bagian Iterasi 3b |
+| Tahap A | Workflow CI Linux `-race` siap pakai + petunjuk pasang ke GitHub | SELESAI (belum dieksekusi di GitHub karena belum ada remote) | `.github/workflows/ci.yml`, `README.md` |
+| Tahap B.1 | `SavedAnswer.seq` (`>=1`, monoton per soal), kolom `answers.seq`, respons `{question_id, applied, seq}`, tes urutan tertukar | SELESAI | `migrations/007_seq_and_session_reason.sql`, `internal/store/store.go`, `TestSeqOutOfOrderAtomicSubmitAndRevokedSessionCodes` |
+| Tahap B.2 | Sanitasi HTML allowlist (`bluemonday`, pure Go), TeX `\(...\)`/`\[...\]`, `media_manifest: [{name, bytes}]`, tes XSS | SELESAI | `internal/exam/sanitize.go`, `internal/exam/sanitize_test.go`, `internal/exam/cache.go`, `TestMeLogoutExamInfoAndMediaManifest` |
+| Tahap B.3 | Kode error `401 session_replaced` dan `401 session_released` + dokumentasi perilaku klien (antrean lokal tidak dibuang) | SELESAI | `internal/auth/auth.go`, `internal/httpapi/server.go`, `docs/openapi.yaml`, `TestSeqOutOfOrderAtomicSubmitAndRevokedSessionCodes` |
+| Tahap B.4 | `GET /api/me`, `POST /api/logout`, dan `ExamInfo` (`judul, durasi_detik, aturan, mulai, selesai`) di `/api/login` & `/api/me` | SELESAI | `internal/httpapi/server.go`, `internal/exam/service.go`, `TestMeLogoutExamInfoAndMediaManifest` |
+| Tahap B.5 | `POST /api/sessions/{id}/submit` body opsional `{answers:[...]}` atomik (aturan `seq` sama) | SELESAI | `internal/store/store.go`, `internal/httpapi/server.go`, `TestSeqOutOfOrderAtomicSubmitAndRevokedSessionCodes` |
+| Tahap B.6 | Klarifikasi `questions` sudah urut murid (`urutan_soal` hanya referensi) | SELESAI | `docs/openapi.yaml`, `internal/exam/service.go` |
+| Tahap B.7 | Dokumentasi fallback aman untuk soal bertipe tak dikenal | SELESAI | `docs/openapi.yaml` |
+| Tahap B.8 | Pembaruan `cmd/seed` (tabel, `sub`/`sup`, TeX, gambar inline & di opsi), k6/loadgen/crashcheck/gladi, dan `docs/openapi.yaml` v0.4.0 | SELESAI | `cmd/seed/main.go`, `loadtest/*.js`, `cmd/loadgen/main.go`, `cmd/crashcheck/main.go`, `internal/httpapi/gladi.html`, `docs/openapi.yaml` |

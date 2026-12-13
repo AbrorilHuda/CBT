@@ -26,6 +26,8 @@ func TestOpenAPIContractMatchesCoreBehavior(t *testing.T) {
 	requiredPaths := []string{
 		"/healthz:",
 		"/api/login:",
+		"/api/me:",
+		"/api/logout:",
 		"/api/exams/{id}/start:",
 		"/api/sessions/{id}/ready:",
 		"/api/sessions/{id}/answers:",
@@ -96,8 +98,18 @@ func TestOpenAPIContractMatchesCoreBehavior(t *testing.T) {
 	if recLogin.Code != http.StatusOK {
 		t.Fatalf("login failed: %d", recLogin.Code)
 	}
-	assertKeys("login", recLogin.Body.Bytes(), "user", "exam_id")
+	assertKeys("login", recLogin.Body.Bytes(), "user", "exam_id", "exam")
 	cookie := recLogin.Result().Cookies()[0]
+
+	// 2b. GET /api/me shape
+	recMe := httptest.NewRecorder()
+	reqMe := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	reqMe.AddCookie(cookie)
+	env.handler.ServeHTTP(recMe, reqMe)
+	if recMe.Code != http.StatusOK {
+		t.Fatalf("GET /api/me failed: %d", recMe.Code)
+	}
+	assertKeys("me", recMe.Body.Bytes(), "user", "exam_id", "exam", "server_time")
 
 	assertErrorShape("needs_release", env.loginStudentDevice(t, "NIS0001", env.pins["NIS0001"], env.token, "d2"), http.StatusConflict, "needs_release")
 
@@ -106,7 +118,7 @@ func TestOpenAPIContractMatchesCoreBehavior(t *testing.T) {
 	reqStart := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
 	reqStart.AddCookie(cookie)
 	env.handler.ServeHTTP(recStart, reqStart)
-	assertKeys("start", recStart.Body.Bytes(), "session_id", "exam_id", "judul", "status", "durasi_detik", "started_at", "deadline_at", "remaining_seconds", "urutan_soal", "questions", "answers")
+	assertKeys("start", recStart.Body.Bytes(), "session_id", "exam_id", "judul", "status", "durasi_detik", "started_at", "deadline_at", "remaining_seconds", "urutan_soal", "questions", "media_manifest", "answers")
 
 	// 4. answers before ready -> session_not_ready
 	recNotReady := httptest.NewRecorder()
@@ -154,4 +166,16 @@ func TestOpenAPIContractMatchesCoreBehavior(t *testing.T) {
 	recGladi := httptest.NewRecorder()
 	env.handler.ServeHTTP(recGladi, httptest.NewRequest(http.MethodGet, "/api/gladi/pack", nil))
 	assertErrorShape("gladi_disabled", recGladi, http.StatusNotFound, "gladi_disabled")
+
+	// 11. invalid_seq + logout + required contract clauses in openapi.yaml
+	for _, mustDoc := range []string{"invalid_seq", "session_replaced", "session_released", "media_manifest", "bluemonday", "fallback"} {
+		if !strings.Contains(spec, mustDoc) {
+			t.Fatalf("docs/openapi.yaml missing documented contract keyword %q", mustDoc)
+		}
+	}
+	recLogout := httptest.NewRecorder()
+	reqLogout := httptest.NewRequest(http.MethodPost, "/api/logout", nil)
+	reqLogout.AddCookie(cookie)
+	env.handler.ServeHTTP(recLogout, reqLogout)
+	assertKeys("logout", recLogout.Body.Bytes(), "logged_out")
 }

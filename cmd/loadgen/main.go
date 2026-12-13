@@ -220,6 +220,10 @@ func main() {
 					Tipe  string `json:"tipe"`
 					Media string `json:"media"`
 				} `json:"questions"`
+				MediaManifest []struct {
+					Name  string `json:"name"`
+					Bytes int64  `json:"bytes"`
+				} `json:"media_manifest"`
 			}
 			_ = json.Unmarshal(body, &startOut)
 			if startOut.SessionID == 0 || len(startOut.Questions) == 0 {
@@ -242,7 +246,7 @@ func main() {
 				}
 				ans := make([]map[string]any, 0, n)
 				for k := 0; k < n; k++ {
-					ans = append(ans, map[string]any{"question_id": startOut.Questions[k].ID, "jawaban": "A"})
+					ans = append(ans, map[string]any{"question_id": startOut.Questions[k].ID, "jawaban": "A", "seq": 1})
 				}
 				ansBody, _ := json.Marshal(map[string]any{"answers": ans})
 				_, _, _ = doReq(hc, "save_answer", http.MethodPut, fmt.Sprintf("/api/sessions/%d/answers", startOut.SessionID), ansBody)
@@ -257,9 +261,17 @@ func main() {
 
 			// Normal / Stress flow
 			if cfg.FetchMedia {
-				for _, q := range startOut.Questions {
-					if q.Media != "" {
-						_, _, _ = doReq(hc, "media", http.MethodGet, "/media/"+q.Media, nil)
+				if len(startOut.MediaManifest) > 0 {
+					for _, m := range startOut.MediaManifest {
+						if m.Name != "" {
+							_, _, _ = doReq(hc, "media", http.MethodGet, "/media/"+m.Name, nil)
+						}
+					}
+				} else {
+					for _, q := range startOut.Questions {
+						if q.Media != "" {
+							_, _, _ = doReq(hc, "media", http.MethodGet, "/media/"+q.Media, nil)
+						}
 					}
 				}
 			}
@@ -269,16 +281,18 @@ func main() {
 				thinkMin, thinkMax = 0.6, 1.5
 			}
 			lastHB := time.Now()
+			seqByQ := make(map[int64]int64, len(startOut.Questions))
 			for _, q := range startOut.Questions {
 				waitSec := thinkMin + rng.Float64()*(thinkMax-thinkMin)
 				time.Sleep(time.Duration(waitSec * float64(time.Second)))
 
+				seqByQ[q.ID]++
 				jaw := choices[rng.Intn(len(choices))]
 				if q.Tipe == "esai" {
 					jaw = fmt.Sprintf("Jawaban esai uji untuk soal %d oleh %s.", q.ID, card.NIS)
 				}
 				ansBody, _ := json.Marshal(map[string]any{
-					"answers": []map[string]any{{"question_id": q.ID, "jawaban": jaw}},
+					"answers": []map[string]any{{"question_id": q.ID, "jawaban": jaw, "seq": seqByQ[q.ID]}},
 				})
 				_, _, _ = doReq(hc, "save_answer", http.MethodPut, fmt.Sprintf("/api/sessions/%d/answers", startOut.SessionID), ansBody)
 

@@ -26,6 +26,7 @@ type ackRecord struct {
 	SessionID  int64  `json:"session_id"`
 	QuestionID int64  `json:"question_id"`
 	Jawaban    string `json:"jawaban"`
+	QSeq       int64  `json:"q_seq"`
 	Seq        int64  `json:"seq"`
 }
 
@@ -283,6 +284,7 @@ func runLoad(ctx context.Context, baseURL, token string, pins map[string]string,
 
 			// Continuously save answers until ctx canceled or server dies
 			step := 0
+			qSeq := make(map[int64]int64, len(startOut.Questions))
 			for {
 				if ctx.Err() != nil {
 					return
@@ -290,10 +292,11 @@ func runLoad(ctx context.Context, baseURL, token string, pins map[string]string,
 				q := startOut.Questions[step%len(startOut.Questions)]
 				jaw := choices[(idx+step)%len(choices)]
 				step++
+				qSeq[q.ID]++
 
 				payload, _ := json.Marshal(map[string]any{
 					"answers": []map[string]any{
-						{"question_id": q.ID, "jawaban": jaw},
+						{"question_id": q.ID, "jawaban": jaw, "seq": qSeq[q.ID]},
 					},
 				})
 				putReq, _ := http.NewRequestWithContext(ctx, http.MethodPut, fmt.Sprintf("%s/api/sessions/%d/answers", baseURL, startOut.SessionID), bytes.NewReader(payload))
@@ -311,6 +314,7 @@ func runLoad(ctx context.Context, baseURL, token string, pins map[string]string,
 						SessionID:  startOut.SessionID,
 						QuestionID: q.ID,
 						Jawaban:    jaw,
+						QSeq:       qSeq[q.ID],
 					}); err != nil {
 						totalErrs.Add(1)
 						return
@@ -343,7 +347,11 @@ func runVerify(dbPath, logPath string) error {
 	}
 	defer f.Close()
 
-	expected := make(map[answerKey]string)
+	type expectedAns struct {
+		jawaban string
+		qSeq    int64
+	}
+	expected := make(map[answerKey]expectedAns)
 	totalEvents := 0
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
@@ -355,7 +363,10 @@ func runVerify(dbPath, logPath string) error {
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
 			return fmt.Errorf("parse ack line: %w", err)
 		}
-		expected[answerKey{SessionID: rec.SessionID, QuestionID: rec.QuestionID}] = rec.Jawaban
+		expected[answerKey{SessionID: rec.SessionID, QuestionID: rec.QuestionID}] = expectedAns{
+			jawaban: rec.Jawaban,
+			qSeq:    rec.QSeq,
+		}
 		totalEvents++
 	}
 	if err := scanner.Err(); err != nil {
@@ -371,19 +382,19 @@ func runVerify(dbPath, logPath string) error {
 	}
 	defer db.Close()
 
-	actual := make(map[answerKey]string, len(expected))
-	rows, err := db.Query(`SELECT session_id, question_id, jawaban FROM answers`)
+	actual := make(map[answerKey]expectedAns, len(expected))
+	rows, err := db.Query(`SELECT session_id, question_id, jawaban, seq FROM answers`)
 	if err != nil {
 		return fmt.Errorf("query answers: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var sid, qid int64
+		var sid, qid, qseq int64
 		var jaw string
-		if err := rows.Scan(&sid, &qid, &jaw); err != nil {
+		if err := rows.Scan(&sid, &qid, &jaw, &qseq); err != nil {
 			return err
 		}
-		actual[answerKey{SessionID: sid, QuestionID: qid}] = jaw
+		actual[answerKey{SessionID: sid, QuestionID: qid}] = expectedAns{jawaban: jaw, qSeq: qseq}
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -391,13 +402,23 @@ func runVerify(dbPath, logPath string) error {
 
 	missing := 0
 	mismatched := 0
+	inFlightNewer := 0
 	for k, want := range expected {
 		got, ok := actual[k]
 		if !ok {
 			missing++
 			continue
 		}
-		if got != want {
+		if want.qSeq > 0 {
+			if got.qSeq < want.qSeq {
+				mismatched++
+			} else if got.qSeq == want.qSeq && got.jawaban != want.jawaban {
+				mismatched++
+			} else if got.qSeq > want.qSeq {
+				// Newer write committed right before kill, before HTTP 200 reached client.
+				inFlightNewer++
+			}
+		} else if got.jawaban != want.jawaban {
 			mismatched++
 		}
 	}
@@ -407,6 +428,9 @@ func runVerify(dbPath, logPath string) error {
 	fmt.Printf("Pasangan (sesi,soal)    : %d\n", len(expected))
 	fmt.Printf("Jawaban hilang (target 0): %d\n", missing)
 	fmt.Printf("Jawaban tidak cocok     : %d\n", mismatched)
+	if inFlightNewer > 0 {
+		fmt.Printf("Tulis in-flight lebih baru (seq>ack): %d (sah, COMMIT selesai sebelum kill)\n", inFlightNewer)
+	}
 
 	if missing > 0 || mismatched > 0 {
 		return fmt.Errorf("ditemukan %d jawaban hilang dan %d jawaban tidak cocok", missing, mismatched)

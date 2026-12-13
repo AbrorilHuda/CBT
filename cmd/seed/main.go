@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"cat-aida/internal/auth"
+	"cat-aida/internal/exam"
 	"cat-aida/internal/store"
 )
 
@@ -211,15 +212,24 @@ func main() {
 	}
 	_ = csvFile.Close()
 
-	// Seed 1 exam active for 24 hours
+	// Seed 1 exam active for 24 hours with sanitized HTML instructions
 	now := time.Now().Unix()
+	aturanHTML := exam.SanitizeQuestionHTML(
+		`<p><strong>Petunjuk Pengerjaan Ujian:</strong></p>` +
+			`<ol>` +
+			`<li>Pastikan paket soal dan gambar selesai diunduh sebelum menekan <em>Mulai Ujian</em>.</li>` +
+			`<li>Jawaban tersimpan otomatis ke server; jangan berpindah perangkat tanpa izin proktor.</li>` +
+			`<li>Sisa waktu dihitung oleh server dan ujian akan terkumpul otomatis saat waktu habis.</li>` +
+			`</ol>`,
+	)
 	res, err := tx.Exec(
-		`INSERT INTO exams (judul, durasi_menit, mulai, selesai, token, token_active, settings_json) VALUES (?, ?, ?, ?, ?, 1, ?)`,
+		`INSERT INTO exams (judul, durasi_menit, mulai, selesai, token, token_active, aturan, settings_json) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
 		"Ujian Simulasi CAT Sekolah",
 		*durasi,
 		now-3600,
 		now+86400,
 		examToken,
+		aturanHTML,
 		`{"acak_soal":true}`,
 	)
 	if err != nil {
@@ -282,7 +292,9 @@ func main() {
 
 		if i > pgCount {
 			// Soal esai
-			isi := fmt.Sprintf("Soal esai nomor %d: Jelaskan secara ringkas dan jelas konsep utama dari materi pada bab terkait.", i)
+			isi := exam.SanitizeQuestionHTML(fmt.Sprintf(
+				`<p><strong>Soal esai nomor %d:</strong> Jelaskan secara ringkas dan jelas konsep utama dari materi pada bab terkait, sertakan rumus \(F = m \cdot a\) bila relevan.</p>`, i,
+			))
 			kunciRubrik := fmt.Sprintf("RUBRIK_RAHASIA_ESAI_%d: harus memuat definisi dan contoh.", i)
 			if _, err := qStmt.Exec(examID, store.QuestionTypeEsai, isi, "[]", kunciRubrik, poinPerSoal, groupID, mediaName, `{}`); err != nil {
 				_ = qStmt.Close()
@@ -293,22 +305,69 @@ func main() {
 			continue
 		}
 
-		isi := fmt.Sprintf("Pertanyaan nomor %d: Perhatikan informasi berikut dan pilihlah jawaban yang paling tepat.", i)
-		if groupID.Valid {
-			isi = fmt.Sprintf("[Kelompok %s] %s", groupID.String, isi)
-		}
-
+		var rawIsi string
 		opsi := make([]optionItem, 5)
 		for idx, k := range keys {
 			opsi[idx] = optionItem{
 				Kode: k,
-				Teks: fmt.Sprintf("Pilihan %s untuk soal %d", k, i),
+				Teks: fmt.Sprintf("<p>Pilihan <strong>%s</strong> untuk soal %d</p>", k, i),
 			}
 		}
+
+		switch i {
+		case 1:
+			// Rich HTML table + subscript/superscript
+			rawIsi = `<p>Perhatikan tabel hasil pengukuran reaksi <strong>H<sub>2</sub>O</strong> dan <strong>CO<sub>2</sub></strong> berikut:</p>` +
+				`<table><thead><tr><th>Sampel</th><th>Suhu (&deg;C)</th><th>Laju (x<sup>2</sup>)</th></tr></thead>` +
+				`<tbody><tr><td>A</td><td>25</td><td>4</td></tr><tr><td>B</td><td>35</td><td>9</td></tr></tbody></table>` +
+				`<p>Berdasarkan tabel di atas, manakah kesimpulan yang paling tepat?</p>`
+		case 2:
+			// TeX inline and display formulas
+			rawIsi = `<p>Diketahui energi relativistik \(E = mc^2\) dan fungsi kurva berikut:</p>` +
+				`<p>\[\int_0^1 x^2\,dx = \frac{1}{3}\]</p>` +
+				`<p>Jika \(x = 3\), hitunglah nilai dari \(2x^2 + 1\).</p>`
+			opsi[0].Teks = `<p>Nilai \(19\) (paling tepat)</p>`
+			opsi[1].Teks = `<p>Nilai \(17\)</p>`
+		case 3:
+			// Inline image in body + images inside options
+			inlineImg := "inline-03.webp"
+			opsiImgA := "opsi-03a.webp"
+			opsiImgB := "opsi-03b.webp"
+			for _, img := range []struct {
+				name string
+				kb   int
+			}{{inlineImg, 64}, {opsiImgA, 48}, {opsiImgB, 48}} {
+				if err := writeDummyWebP(filepath.Join(*mediaDir, img.name), img.kb*1024); err != nil {
+					_ = qStmt.Close()
+					_ = tx.Rollback()
+					fmt.Fprintf(os.Stderr, "write media %s: %v\n", img.name, err)
+					os.Exit(1)
+				}
+				mediaCount++
+			}
+			rawIsi = `<p>Perhatikan gambar diagram berikut sebelum memilih grafik yang sesuai:</p>` +
+				`<p><img src="/media/inline-03.webp" alt="Diagram soal 3" width="320" height="180"></p>`
+			opsi[0].Teks = `<p>Grafik A <br><img src="/media/opsi-03a.webp" alt="Grafik pilihan A" width="180" height="120"></p>`
+			opsi[1].Teks = `<p>Grafik B <br><img src="/media/opsi-03b.webp" alt="Grafik pilihan B" width="180" height="120"></p>`
+		default:
+			rawIsi = fmt.Sprintf("<p>Pertanyaan nomor %d: Perhatikan informasi berikut dan pilihlah jawaban yang paling tepat.</p>", i)
+			if groupID.Valid {
+				rawIsi = fmt.Sprintf("<p><strong>[Kelompok %s]</strong> Pertanyaan nomor %d: Perhatikan wacana dan pilihlah jawaban yang paling tepat.</p>", groupID.String, i)
+			}
+		}
+
+		isi := exam.SanitizeQuestionHTML(rawIsi)
 		opsiBytes, _ := json.Marshal(opsi)
+		cleanOpsi, err := exam.SanitizeOptionsJSON(string(opsiBytes))
+		if err != nil {
+			_ = qStmt.Close()
+			_ = tx.Rollback()
+			fmt.Fprintf(os.Stderr, "sanitize options %d: %v\n", i, err)
+			os.Exit(1)
+		}
 		kunci := keys[(i-1)%len(keys)]
 
-		if _, err := qStmt.Exec(examID, store.QuestionTypePG, isi, string(opsiBytes), kunci, poinPerSoal, groupID, mediaName, `{}`); err != nil {
+		if _, err := qStmt.Exec(examID, store.QuestionTypePG, isi, cleanOpsi, kunci, poinPerSoal, groupID, mediaName, `{}`); err != nil {
 			_ = qStmt.Close()
 			_ = tx.Rollback()
 			fmt.Fprintf(os.Stderr, "insert question %d: %v\n", i, err)
