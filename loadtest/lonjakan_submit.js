@@ -68,7 +68,15 @@ export default function (data) {
 
   const startData = startRes.json();
   const sessionID = startData.session_id;
-  const questions = (startData.questions || []).slice(0, 5);
+  const readyRes = requestWithRetry(
+    'POST',
+    `${BASE_URL}/api/sessions/${sessionID}/ready`,
+    null,
+    { tags: { endpoint: 'ready' } }
+  );
+  if (!check(readyRes, { 'ready status 200': (r) => r && r.status === 200 })) {
+    return;
+  }  const questions = (startData.questions || []).slice(0, 5);
   const answers = questions.map((q) => ({ question_id: q.id, jawaban: 'A' }));
   if (answers.length > 0) {
     const saveRes = requestWithRetry(

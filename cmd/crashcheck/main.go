@@ -261,6 +261,19 @@ func runLoad(ctx context.Context, baseURL, token string, pins map[string]string,
 				return
 			}
 
+			// Ready: paket soal diterima -> timer ujian dimulai oleh server (tanpa ini simpan jawaban ditolak).
+			readyReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/api/sessions/%d/ready", baseURL, startOut.SessionID), nil)
+			readyResp, err := client.Do(readyReq)
+			if err != nil {
+				totalErrs.Add(1)
+				return
+			}
+			_ = readyResp.Body.Close()
+			if readyResp.StatusCode != http.StatusOK {
+				totalErrs.Add(1)
+				return
+			}
+
 			if started.Add(1) >= int64(clients/2) && readyCh != nil {
 				readyOnce.Do(func() { close(readyCh) })
 			}

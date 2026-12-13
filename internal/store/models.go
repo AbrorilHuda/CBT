@@ -34,15 +34,24 @@ type Question struct {
 	Media    string         `json:"media"`
 }
 
+// Session statuses. 'menunggu_siap': paket diterima tetapi timer belum jalan (deadline NULL).
+const (
+	StatusMenungguSiap    = "menunggu_siap"
+	StatusBerjalan        = "berjalan"
+	StatusSelesai         = "selesai"
+	StatusMenungguKoreksi = "menunggu_koreksi"
+)
+
 type ExamSession struct {
-	ID             int64           `json:"id"`
-	ExamID         int64           `json:"exam_id"`
-	UserID         int64           `json:"user_id"`
-	StartedAt      int64           `json:"started_at"`
-	DeadlineAt     int64           `json:"deadline_at"`
-	UrutanSoalJSON string          `json:"urutan_soal_json"`
-	Status         string          `json:"status"`
-	Skor           sql.NullFloat64 `json:"skor"`
+	ID             int64
+	ExamID         int64
+	UserID         int64
+	CreatedAt      int64
+	StartedAt      sql.NullInt64 // NULL until /ready
+	DeadlineAt     sql.NullInt64 // NULL until /ready
+	UrutanSoalJSON string
+	Status         string
+	Skor           sql.NullFloat64
 }
 
 type Answer struct {

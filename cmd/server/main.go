@@ -24,15 +24,16 @@ import (
 )
 
 type Config struct {
-	Addr                string `json:"addr"`
-	DBPath              string `json:"db"`
-	MediaDir            string `json:"media"`
-	SyncMode            string `json:"sync"`
-	BatchSize           int    `json:"batch_size"`
-	BatchLinger         string `json:"batch_linger"`
-	DebugSecret         string `json:"debug_secret"`
-	HMACSecret          string `json:"hmac_secret"`
-	SessionActiveWindow string `json:"session_active_window"`
+	Addr                string  `json:"addr"`
+	DBPath              string  `json:"db"`
+	MediaDir            string  `json:"media"`
+	SyncMode            string  `json:"sync"`
+	BatchSize           int     `json:"batch_size"`
+	BatchLinger         string  `json:"batch_linger"`
+	DebugSecret         string  `json:"debug_secret"`
+	HMACSecret          string  `json:"hmac_secret"`
+	SessionActiveWindow string  `json:"session_active_window"`
+	WaitingTimeout      string  `json:"waiting_timeout"`
 	LoginMaxFail        int     `json:"login_max_fail"`
 	LoginLockout        string  `json:"login_lockout"`
 	GladiEnabled        bool    `json:"gladi"`
@@ -43,10 +44,10 @@ type Config struct {
 }
 
 type parsedConfig struct {
-	cfg           Config
-	batchLinger   time.Duration
-	activeWindow  time.Duration
-	loginLockout  time.Duration
+	cfg          Config
+	batchLinger  time.Duration
+	activeWindow time.Duration
+	loginLockout time.Duration
 }
 
 func loadConfig() (parsedConfig, error) {
@@ -58,6 +59,7 @@ func loadConfig() (parsedConfig, error) {
 		BatchSize:           200,
 		BatchLinger:         "0ms",
 		SessionActiveWindow: "90s",
+		WaitingTimeout:      "30m",
 		LoginMaxFail:        5,
 		LoginLockout:        "60s",
 		GladiGreenSec:       15,
@@ -75,6 +77,7 @@ func loadConfig() (parsedConfig, error) {
 	debugSecret := flag.String("debug-secret", "", "optional secret header X-Debug-Secret for POST /debug/stats/reset")
 	hmacSecret := flag.String("hmac-secret", "", "optional HMAC secret for student PIN verification (default: stored in DB)")
 	activeWindow := flag.String("session-active-window", "", "seconds/duration before another device can take over a quiet student session (default 90s)")
+	waitingTimeout := flag.String("waiting-timeout", "", "cancel sessions stuck in menunggu_siap (package never confirmed ready) after this long (default 30m)")
 	loginMaxFail := flag.Int("login-max-fail", -1, "max failed login attempts per NIS/IP before lockout (0 disables, default 5)")
 	loginLockout := flag.String("login-lockout", "", "login rate-limit lockout duration (default 60s)")
 	gladiFlag := flag.Bool("gladi", false, "enable field rehearsal mode (/gladi, /api/gladi/*)")
@@ -166,6 +169,9 @@ func loadConfig() (parsedConfig, error) {
 	}
 	if *activeWindow != "" {
 		cfg.SessionActiveWindow = *activeWindow
+	}
+	if *waitingTimeout != "" {
+		cfg.WaitingTimeout = *waitingTimeout
 	}
 	if *loginMaxFail >= 0 {
 		cfg.LoginMaxFail = *loginMaxFail
@@ -266,6 +272,12 @@ func main() {
 	})
 	rateLimiter := auth.NewLoginRateLimiter(cfg.LoginMaxFail, pc.loginLockout)
 	examSvc := exam.NewService(st)
+	if d, err := time.ParseDuration(cfg.WaitingTimeout); err == nil {
+		examSvc.SetWaitingTimeout(d)
+	} else {
+		logger.Error("invalid waiting_timeout", "value", cfg.WaitingTimeout, "err", err)
+		os.Exit(1)
+	}
 	api := httpapi.NewServer(st, authSvc, examSvc, httpapi.ServerOptions{
 		MediaDir:       cfg.MediaDir,
 		DebugSecret:    cfg.DebugSecret,

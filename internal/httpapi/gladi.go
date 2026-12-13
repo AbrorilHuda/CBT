@@ -43,6 +43,7 @@ func (s *Server) registerGladiRoutes() {
 	s.mux.Handle("GET /gladi", s.instrument("gladi_page", http.HandlerFunc(s.handleGladiPage)))
 	s.mux.Handle("GET /api/gladi/pack", s.instrument("gladi_pack", http.HandlerFunc(s.handleGladiPack)))
 	s.mux.Handle("PUT /api/gladi/answer", s.instrument("gladi_answer", http.HandlerFunc(s.handleGladiAnswer)))
+	s.mux.Handle("POST /api/gladi/ready", s.instrument("gladi_ready", http.HandlerFunc(s.handleGladiReady)))
 	s.mux.Handle("POST /api/gladi/heartbeat", s.instrument("gladi_heartbeat", http.HandlerFunc(s.handleGladiHeartbeat)))
 	s.mux.Handle("POST /api/gladi/report", s.instrument("gladi_report", http.HandlerFunc(s.handleGladiReport)))
 
@@ -76,7 +77,7 @@ func (s *Server) setGladiConfig(enabled bool, examID int64) {
 
 func (s *Server) handleGladiPage(w http.ResponseWriter, r *http.Request) {
 	if !s.isGladiEnabled() {
-		writeError(w, http.StatusNotFound, "mode gladi tidak aktif (jalankan server dengan -gladi atau aktifkan dari dashboard proktor)")
+		writeErrorCode(w, http.StatusNotFound, "gladi_disabled", "mode gladi tidak aktif (jalankan server dengan -gladi atau aktifkan dari dashboard proktor)")
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -87,7 +88,7 @@ func (s *Server) handleGladiPage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGladiPack(w http.ResponseWriter, r *http.Request) {
 	if !s.isGladiEnabled() {
-		writeError(w, http.StatusNotFound, "mode gladi tidak aktif")
+		writeErrorCode(w, http.StatusNotFound, "gladi_disabled", "mode gladi tidak aktif")
 		return
 	}
 	pack, err := s.examSvc.GetGladiPack(r.Context(), s.getGladiExamID())
@@ -111,7 +112,7 @@ type gladiAnswerReq struct {
 
 func (s *Server) handleGladiAnswer(w http.ResponseWriter, r *http.Request) {
 	if !s.isGladiEnabled() {
-		writeError(w, http.StatusNotFound, "mode gladi tidak aktif")
+		writeErrorCode(w, http.StatusNotFound, "gladi_disabled", "mode gladi tidak aktif")
 		return
 	}
 	var req gladiAnswerReq
@@ -128,13 +129,37 @@ func (s *Server) handleGladiAnswer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"saved": 1, "server_time": time.Now().Unix()})
 }
 
+// handleGladiReady mimics the real "paket siap" step (POST /api/sessions/{id}/ready) without creating a session.
+func (s *Server) handleGladiReady(w http.ResponseWriter, r *http.Request) {
+	if !s.isGladiEnabled() {
+		writeErrorCode(w, http.StatusNotFound, "gladi_disabled", "mode gladi tidak aktif")
+		return
+	}
+	dur, err := s.examSvc.GladiDurasiDetik(r.Context(), s.getGladiExamID())
+	if err != nil {
+		if errors.Is(err, exam.ErrExamNotFound) {
+			writeErrorCode(w, http.StatusNotFound, "exam_not_found", "belum ada ujian untuk gladi")
+			return
+		}
+		s.logger.Error("gladi ready failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":            "berjalan",
+		"durasi_detik":      dur,
+		"remaining_seconds": dur,
+		"server_time":       time.Now().Unix(),
+	})
+}
+
 type gladiHeartbeatReq struct {
 	DeviceID string `json:"device_id"`
 }
 
 func (s *Server) handleGladiHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if !s.isGladiEnabled() {
-		writeError(w, http.StatusNotFound, "mode gladi tidak aktif")
+		writeErrorCode(w, http.StatusNotFound, "gladi_disabled", "mode gladi tidak aktif")
 		return
 	}
 	var req gladiHeartbeatReq
@@ -155,7 +180,7 @@ type gladiReportReq struct {
 
 func (s *Server) handleGladiReport(w http.ResponseWriter, r *http.Request) {
 	if !s.isGladiEnabled() {
-		writeError(w, http.StatusNotFound, "mode gladi tidak aktif")
+		writeErrorCode(w, http.StatusNotFound, "gladi_disabled", "mode gladi tidak aktif")
 		return
 	}
 	var req gladiReportReq

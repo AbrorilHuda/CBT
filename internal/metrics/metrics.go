@@ -189,12 +189,12 @@ func (r *Registry) ObserveCommit(d time.Duration, isErr bool) {
 	r.commitDur.Observe(d, isErr)
 }
 
-func (r *Registry) IncActiveConns()      { r.activeConns.Add(1) }
-func (r *Registry) DecActiveConns()      { r.activeConns.Add(-1) }
-func (r *Registry) ActiveConns() int64   { return r.activeConns.Load() }
-func (r *Registry) IncInflight()         { r.inflight.Add(1) }
-func (r *Registry) DecInflight()         { r.inflight.Add(-1) }
-func (r *Registry) Inflight() int64      { return r.inflight.Load() }
+func (r *Registry) IncActiveConns()              { r.activeConns.Add(1) }
+func (r *Registry) DecActiveConns()              { r.activeConns.Add(-1) }
+func (r *Registry) ActiveConns() int64           { return r.activeConns.Load() }
+func (r *Registry) IncInflight()                 { r.inflight.Add(1) }
+func (r *Registry) DecInflight()                 { r.inflight.Add(-1) }
+func (r *Registry) Inflight() int64              { return r.inflight.Load() }
 func (r *Registry) QueueWait() HistogramSnapshot { return r.queueWait.Snapshot() }
 func (r *Registry) CommitDur() HistogramSnapshot { return r.commitDur.Snapshot() }
 

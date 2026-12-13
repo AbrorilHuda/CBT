@@ -57,4 +57,9 @@ func TestStoreOpenPragmasAndMigrations(t *testing.T) {
 	if _, err := st2.ReadDB().ExecContext(ctx, `INSERT INTO users (nis, nama, role) VALUES ('X', 'X', 'murid')`); err == nil {
 		t.Fatalf("expected readDB to reject writes")
 	}
+
+	// Verify 003_users_role.sql allows role='proktor'
+	if _, err := st2.WriteDB().ExecContext(ctx, `INSERT INTO users (nis, nama, role) VALUES ('prok1', 'Proktor 1', 'proktor')`); err != nil {
+		t.Fatalf("expected role='proktor' to be allowed after migration 003: %v", err)
+	}
 }

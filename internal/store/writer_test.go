@@ -46,13 +46,14 @@ func seedBasicExam(t *testing.T, st *Store, numStudents, numQuestions int) (exam
 		sess, err := st.CreateExamSession(ctx, ExamSession{
 			ExamID:         examID,
 			UserID:         uid,
-			StartedAt:      now,
-			DeadlineAt:     now + 3600,
+			CreatedAt:      now,
 			UrutanSoalJSON: "[]",
-			Status:         "berjalan",
 		})
 		if err != nil {
 			t.Fatalf("create session: %v", err)
+		}
+		if _, err := st.MarkSessionReady(ctx, sess.ID, uid, now); err != nil {
+			t.Fatalf("mark session ready: %v", err)
 		}
 		sessionIDs = append(sessionIDs, sess.ID)
 	}
@@ -195,7 +196,7 @@ func TestBatchWriterGracefulShutdownFlushesQueue(t *testing.T) {
 			t.Fatalf("insert q: %v", err)
 		}
 	}
-	_, err = st.WriteDB().Exec(`INSERT INTO exam_sessions (exam_id, user_id, started_at, deadline_at, urutan_soal_json, status) VALUES (1, 1, ?, ?, '[]', 'berjalan')`, now, now+3600)
+	_, err = st.WriteDB().Exec(`INSERT INTO exam_sessions (exam_id, user_id, created_at, started_at, deadline_at, urutan_soal_json, status) VALUES (1, 1, ?, ?, ?, '[]', 'berjalan')`, now, now, now+3600)
 	if err != nil {
 		t.Fatalf("insert session: %v", err)
 	}

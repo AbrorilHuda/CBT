@@ -21,10 +21,12 @@ import (
 )
 
 var (
-	ErrNotFound      = errors.New("not found")
-	ErrForbidden     = errors.New("forbidden")
-	ErrSessionClosed = errors.New("session already finished or deadline passed")
-	ErrNeedsRelease  = errors.New("needs_release")
+	ErrNotFound        = errors.New("not found")
+	ErrForbidden       = errors.New("forbidden")
+	ErrSessionClosed   = errors.New("session already finished or deadline passed")
+	ErrNeedsRelease    = errors.New("needs_release")
+	ErrSessionNotReady = errors.New("session not ready: call /ready first")
+	ErrExamNotOpen     = errors.New("exam is outside its allowed time window")
 )
 
 type Config struct {
@@ -213,21 +215,58 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			return fmt.Errorf("read migration %s: %w", name, err)
 		}
 
-		tx, err := db.Begin()
-		if err != nil {
-			return fmt.Errorf("begin migration %s: %w", name, err)
+		if err := applyMigration(db, name, string(sqlBytes)); err != nil {
+			return err
 		}
-		if _, err := tx.Exec(string(sqlBytes)); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("exec migration %s: %w", name, err)
+	}
+	return nil
+}
+
+// applyMigration runs one migration file in a single transaction on a pinned connection.
+// foreign_keys is switched OFF for the duration (the PRAGMA is a no-op inside a transaction), which is
+// required for table rebuilds; foreign_key_check must come back empty before commit, then it is restored.
+func applyMigration(db *sql.DB, name, sqlText string) (err error) {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("migration %s: get connection: %w", name, err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+		return fmt.Errorf("migration %s: disable foreign keys: %w", name, err)
+	}
+	defer func() {
+		if _, e := conn.ExecContext(ctx, `PRAGMA foreign_keys=ON`); e != nil && err == nil {
+			err = fmt.Errorf("migration %s: re-enable foreign keys: %w", name, e)
 		}
-		if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, name, time.Now().Unix()); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("record migration %s: %w", name, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %s: %w", name, err)
-		}
+	}()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin migration %s: %w", name, err)
+	}
+	if _, err := tx.Exec(sqlText); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("exec migration %s: %w", name, err)
+	}
+	rows, err := tx.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("migration %s: foreign_key_check: %w", name, err)
+	}
+	violated := rows.Next()
+	_ = rows.Close()
+	if violated {
+		_ = tx.Rollback()
+		return fmt.Errorf("migration %s: foreign key violations after migration", name)
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, name, time.Now().Unix()); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("record migration %s: %w", name, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration %s: %w", name, err)
 	}
 	return nil
 }
@@ -390,34 +429,31 @@ func (s *Store) EnsureHMACSecret(ctx context.Context, override string) (string, 
 	return s.GetSetting(ctx, "hmac_secret")
 }
 
-func (s *Store) GetExamSession(ctx context.Context, examID, userID int64) (*ExamSession, error) {
+const sessionCols = `id, exam_id, user_id, created_at, started_at, deadline_at, urutan_soal_json, status, skor`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSession(row rowScanner) (*ExamSession, error) {
 	var es ExamSession
-	err := s.readDB.QueryRowContext(ctx,
-		`SELECT id, exam_id, user_id, started_at, deadline_at, urutan_soal_json, status, skor
-		 FROM exam_sessions WHERE exam_id = ? AND user_id = ?`, examID, userID,
-	).Scan(&es.ID, &es.ExamID, &es.UserID, &es.StartedAt, &es.DeadlineAt, &es.UrutanSoalJSON, &es.Status, &es.Skor)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
+	if err := row.Scan(&es.ID, &es.ExamID, &es.UserID, &es.CreatedAt, &es.StartedAt, &es.DeadlineAt, &es.UrutanSoalJSON, &es.Status, &es.Skor); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
 		return nil, err
 	}
 	return &es, nil
 }
 
+func (s *Store) GetExamSession(ctx context.Context, examID, userID int64) (*ExamSession, error) {
+	return scanSession(s.readDB.QueryRowContext(ctx,
+		`SELECT `+sessionCols+` FROM exam_sessions WHERE exam_id = ? AND user_id = ?`, examID, userID))
+}
+
 func (s *Store) GetExamSessionByID(ctx context.Context, sessionID int64) (*ExamSession, error) {
-	var es ExamSession
-	err := s.readDB.QueryRowContext(ctx,
-		`SELECT id, exam_id, user_id, started_at, deadline_at, urutan_soal_json, status, skor
-		 FROM exam_sessions WHERE id = ?`, sessionID,
-	).Scan(&es.ID, &es.ExamID, &es.UserID, &es.StartedAt, &es.DeadlineAt, &es.UrutanSoalJSON, &es.Status, &es.Skor)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &es, nil
+	return scanSession(s.readDB.QueryRowContext(ctx,
+		`SELECT `+sessionCols+` FROM exam_sessions WHERE id = ?`, sessionID))
 }
 
 func (s *Store) ListAnswersBySession(ctx context.Context, sessionID int64) ([]Answer, error) {
@@ -440,15 +476,21 @@ func (s *Store) ListAnswersBySession(ctx context.Context, sessionID int64) ([]An
 	return answers, rows.Err()
 }
 
-func (s *Store) CountActiveExamSessions(ctx context.Context) (int64, error) {
+// CountSessionsByStatus returns the number of sessions with the given status.
+func (s *Store) CountSessionsByStatus(ctx context.Context, status string) (int64, error) {
 	var count int64
-	err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM exam_sessions WHERE status = 'berjalan'`).Scan(&count)
+	err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM exam_sessions WHERE status = ?`, status).Scan(&count)
 	return count, err
 }
 
+func (s *Store) CountActiveExamSessions(ctx context.Context) (int64, error) {
+	return s.CountSessionsByStatus(ctx, StatusBerjalan)
+}
+
+// ListExpiredRunningSessions only returns sessions that are running (timer started) and past the cutoff.
 func (s *Store) ListExpiredRunningSessions(ctx context.Context, cutoffUnix int64) ([]int64, error) {
 	rows, err := s.readDB.QueryContext(ctx,
-		`SELECT id FROM exam_sessions WHERE status = 'berjalan' AND deadline_at <= ? ORDER BY deadline_at ASC`,
+		`SELECT id FROM exam_sessions WHERE status = 'berjalan' AND deadline_at IS NOT NULL AND deadline_at <= ? ORDER BY deadline_at ASC`,
 		cutoffUnix,
 	)
 	if err != nil {
@@ -605,29 +647,89 @@ func (s *Store) UpdateLastSeen(ctx context.Context, tokenHash string, nowUnix in
 	})
 }
 
-// CreateExamSession inserts an exam session idempotently via BatchWriter.
-// If (exam_id, user_id) already exists, returns the existing session unchanged.
+// CreateExamSession inserts a session in status 'menunggu_siap' (timer not started: started_at/deadline_at NULL)
+// idempotently via BatchWriter. If (exam_id, user_id) already exists, returns the existing session unchanged.
 func (s *Store) CreateExamSession(ctx context.Context, sess ExamSession) (*ExamSession, error) {
-	var out ExamSession
+	var out *ExamSession
 	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec(
-			`INSERT OR IGNORE INTO exam_sessions (exam_id, user_id, started_at, deadline_at, urutan_soal_json, status)
-			 VALUES (?, ?, ?, ?, ?, ?)`,
-			sess.ExamID, sess.UserID, sess.StartedAt, sess.DeadlineAt, sess.UrutanSoalJSON, sess.Status,
+			`INSERT OR IGNORE INTO exam_sessions (exam_id, user_id, created_at, started_at, deadline_at, urutan_soal_json, status)
+			 VALUES (?, ?, ?, NULL, NULL, ?, 'menunggu_siap')`,
+			sess.ExamID, sess.UserID, sess.CreatedAt, sess.UrutanSoalJSON,
 		)
 		if err != nil {
 			return err
 		}
-		return tx.QueryRow(
-			`SELECT id, exam_id, user_id, started_at, deadline_at, urutan_soal_json, status, skor
-			 FROM exam_sessions WHERE exam_id = ? AND user_id = ?`,
+		out, err = scanSession(tx.QueryRow(
+			`SELECT `+sessionCols+` FROM exam_sessions WHERE exam_id = ? AND user_id = ?`,
 			sess.ExamID, sess.UserID,
-		).Scan(&out.ID, &out.ExamID, &out.UserID, &out.StartedAt, &out.DeadlineAt, &out.UrutanSoalJSON, &out.Status, &out.Skor)
+		))
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &out, nil
+	return out, nil
+}
+
+// MarkSessionReady is idempotent. On the first call for a 'menunggu_siap' session it sets
+// started_at = now, deadline_at = now + exam duration and status 'berjalan' (only inside the exam window).
+// Later calls return the stored values unchanged.
+func (s *Store) MarkSessionReady(ctx context.Context, sessionID, userID, nowUnix int64) (*ExamSession, error) {
+	var out *ExamSession
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		cur, err := scanSession(tx.QueryRow(`SELECT `+sessionCols+` FROM exam_sessions WHERE id = ?`, sessionID))
+		if errors.Is(err, ErrNotFound) {
+			return OpError{Err: ErrNotFound}
+		}
+		if err != nil {
+			return err
+		}
+		if cur.UserID != userID {
+			return OpError{Err: ErrForbidden}
+		}
+		if cur.Status == StatusMenungguSiap {
+			var durMin int
+			var mulai, selesai int64
+			if err := tx.QueryRow(`SELECT durasi_menit, mulai, selesai FROM exams WHERE id = ?`, cur.ExamID).Scan(&durMin, &mulai, &selesai); err != nil {
+				return err
+			}
+			if nowUnix < mulai || nowUnix > selesai {
+				return OpError{Err: ErrExamNotOpen}
+			}
+			deadline := nowUnix + int64(durMin)*60
+			if _, err := tx.Exec(
+				`UPDATE exam_sessions SET started_at = ?, deadline_at = ?, status = 'berjalan' WHERE id = ? AND status = 'menunggu_siap'`,
+				nowUnix, deadline, sessionID,
+			); err != nil {
+				return err
+			}
+			cur.StartedAt = sql.NullInt64{Int64: nowUnix, Valid: true}
+			cur.DeadlineAt = sql.NullInt64{Int64: deadline, Valid: true}
+			cur.Status = StatusBerjalan
+		}
+		out = cur
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// DeleteStaleWaitingSessions cancels sessions stuck in 'menunggu_siap' since before cutoff.
+// They hold no answers (answers are rejected before /ready), so deleting lets the student start again cleanly.
+func (s *Store) DeleteStaleWaitingSessions(ctx context.Context, cutoffUnix int64) (int64, error) {
+	var n int64
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`DELETE FROM exam_sessions WHERE status = 'menunggu_siap' AND created_at <= ?`, cutoffUnix)
+		if err != nil {
+			return err
+		}
+		n, _ = res.RowsAffected()
+		return nil
+	})
+	return n, err
 }
 
 type AnswerInput struct {
@@ -639,11 +741,12 @@ type AnswerInput struct {
 // then upserts all answers inside the single writer batch transaction.
 func (s *Store) UpsertAnswers(ctx context.Context, sessionID, userID int64, items []AnswerInput, nowUnix, toleranceSec int64) (saved int, remaining int64, err error) {
 	err = s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
-		var ownerID, deadlineAt int64
+		var ownerID int64
+		var deadline sql.NullInt64
 		var status string
 		qErr := tx.QueryRow(
 			`SELECT user_id, deadline_at, status FROM exam_sessions WHERE id = ?`, sessionID,
-		).Scan(&ownerID, &deadlineAt, &status)
+		).Scan(&ownerID, &deadline, &status)
 		if errors.Is(qErr, sql.ErrNoRows) {
 			return OpError{Err: ErrNotFound}
 		}
@@ -653,9 +756,13 @@ func (s *Store) UpsertAnswers(ctx context.Context, sessionID, userID int64, item
 		if ownerID != userID {
 			return OpError{Err: ErrForbidden}
 		}
-		if status != "berjalan" || nowUnix > deadlineAt+toleranceSec {
+		if status == StatusMenungguSiap {
+			return OpError{Err: ErrSessionNotReady}
+		}
+		if status != StatusBerjalan || !deadline.Valid || nowUnix > deadline.Int64+toleranceSec {
 			return OpError{Err: ErrSessionClosed}
 		}
+		deadlineAt := deadline.Int64
 
 		for _, item := range items {
 			if _, execErr := tx.Exec(
@@ -699,7 +806,10 @@ func (s *Store) SubmitSession(ctx context.Context, sessionID, userID int64, chec
 		if checkOwner && ownerID != userID {
 			return OpError{Err: ErrForbidden}
 		}
-		if curStatus == "selesai" {
+		if curStatus == StatusMenungguSiap {
+			return OpError{Err: ErrSessionNotReady}
+		}
+		if curStatus == StatusSelesai {
 			status = curStatus
 			if curSkor.Valid {
 				skor = curSkor.Float64

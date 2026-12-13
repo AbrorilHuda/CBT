@@ -61,7 +61,7 @@ export default function () {
     null,
     { tags: { endpoint: 'start' } }
   );
-  check(startRes, {
+  const startOK = check(startRes, {
     'start status 200': (r) => r && r.status === 200,
     'start has questions': (r) => {
       if (!r || r.status !== 200) return false;
@@ -69,4 +69,16 @@ export default function () {
       return b && Array.isArray(b.questions) && b.questions.length > 0;
     },
   });
+
+  if (!startOK) {
+    return;
+  }
+  const sessionID = startRes.json('session_id');
+  const readyRes = requestWithRetry(
+    'POST',
+    `${BASE_URL}/api/sessions/${sessionID}/ready`,
+    null,
+    { tags: { endpoint: 'ready' } }
+  );
+  check(readyRes, { 'ready status 200': (r) => r && r.status === 200 });
 }

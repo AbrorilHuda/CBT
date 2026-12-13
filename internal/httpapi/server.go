@@ -111,6 +111,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/login", s.instrument("login", http.HandlerFunc(s.handleLogin)))
 	s.mux.Handle("POST /api/exams/{id}/start", s.instrument("start", s.requireStudent(http.HandlerFunc(s.handleStartExam))))
 	s.mux.Handle("PUT /api/sessions/{id}/answers", s.instrument("save_answer", s.requireStudent(http.HandlerFunc(s.handleSaveAnswers))))
+	s.mux.Handle("POST /api/sessions/{id}/ready", s.instrument("ready", s.requireStudent(http.HandlerFunc(s.handleReady))))
 	s.mux.Handle("POST /api/sessions/{id}/heartbeat", s.instrument("heartbeat", s.requireStudent(http.HandlerFunc(s.handleHeartbeat))))
 	s.mux.Handle("POST /api/sessions/{id}/submit", s.instrument("submit", s.requireStudent(http.HandlerFunc(s.handleSubmitExam))))
 	s.mux.Handle("POST /api/proktor/users/{id}/release", s.instrument("proktor_release", s.requireProktor(http.HandlerFunc(s.handleProktorRelease))))
@@ -146,6 +147,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDebugStats(w http.ResponseWriter, r *http.Request) {
+	waitingSessions, _ := s.store.CountSessionsByStatus(r.Context(), store.StatusMenungguSiap)
 	activeSessions, err := s.store.CountActiveExamSessions(r.Context())
 	if err != nil {
 		s.logger.Error("count active sessions failed", "err", err)
@@ -160,6 +162,7 @@ func (s *Server) handleDebugStats(w http.ResponseWriter, r *http.Request) {
 		"time":              time.Now().Unix(),
 		"sqlite_sync":       s.store.SyncMode(),
 		"active_sessions":   activeSessions,
+		"waiting_sessions":  waitingSessions,
 		"active_conns":      s.metrics.ActiveConns(),
 		"inflight_requests": s.metrics.Inflight(),
 		"writer":            s.store.WriterStats(),
@@ -245,7 +248,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, auth.ErrInvalidCredentials) {
 			s.rateLimiter.RecordFailure(nisKey, clientIP)
-			writeError(w, http.StatusUnauthorized, "nis, pin, atau token ujian salah")
+			writeErrorCode(w, http.StatusUnauthorized, "invalid_credentials", "nis, pin, atau token ujian salah")
 			return
 		}
 		if errors.Is(err, auth.ErrNeedsRelease) {
@@ -334,22 +337,56 @@ func (s *Server) handleProktorExamToken(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+func (s *Server) writeExamError(w http.ResponseWriter, err error, op string, attrs ...any) {
+	switch {
+	case errors.Is(err, exam.ErrExamNotFound):
+		writeErrorCode(w, http.StatusNotFound, "exam_not_found", "ujian tidak ditemukan")
+	case errors.Is(err, exam.ErrSessionNotFound):
+		writeErrorCode(w, http.StatusNotFound, "session_not_found", "sesi tidak ditemukan")
+	case errors.Is(err, exam.ErrForbidden):
+		writeErrorCode(w, http.StatusForbidden, "forbidden", "sesi ini bukan milik Anda")
+	case errors.Is(err, exam.ErrSessionClosed):
+		writeErrorCode(w, http.StatusConflict, "session_closed", "sesi sudah selesai atau waktu habis")
+	case errors.Is(err, exam.ErrSessionNotReady):
+		writeErrorCode(w, http.StatusConflict, "session_not_ready", "sesi belum dimulai: panggil /ready setelah paket soal siap")
+	case errors.Is(err, exam.ErrExamNotOpen):
+		writeErrorCode(w, http.StatusForbidden, "exam_not_open", "ujian belum dibuka atau sudah ditutup")
+	default:
+		s.logger.Error(op+" failed", append(attrs, "err", err)...)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+	}
+}
+
+func pathID(r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	return id, err == nil && id > 0
+}
+
 func (s *Server) handleStartExam(w http.ResponseWriter, r *http.Request) {
 	user := userFromContext(r.Context())
-	examID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || examID <= 0 {
+	examID, ok := pathID(r)
+	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid exam id")
 		return
 	}
-
 	res, err := s.examSvc.StartExam(r.Context(), examID, user.ID)
 	if err != nil {
-		if errors.Is(err, exam.ErrExamNotFound) {
-			writeError(w, http.StatusNotFound, "exam not found")
-			return
-		}
-		s.logger.Error("start exam failed", "exam_id", examID, "user_id", user.ID, "err", err)
-		writeError(w, http.StatusInternalServerError, "internal server error")
+		s.writeExamError(w, err, "start exam", "exam_id", examID, "user_id", user.ID)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	user := userFromContext(r.Context())
+	sessionID, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	res, err := s.examSvc.Ready(r.Context(), sessionID, user.ID)
+	if err != nil {
+		s.writeExamError(w, err, "ready", "session_id", sessionID, "user_id", user.ID)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -361,12 +398,11 @@ type saveAnswersRequest struct {
 
 func (s *Server) handleSaveAnswers(w http.ResponseWriter, r *http.Request) {
 	user := userFromContext(r.Context())
-	sessionID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || sessionID <= 0 {
+	sessionID, ok := pathID(r)
+	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid session id")
 		return
 	}
-
 	var req saveAnswersRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
@@ -376,20 +412,9 @@ func (s *Server) handleSaveAnswers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "answers must not be empty")
 		return
 	}
-
 	res, err := s.examSvc.SaveAnswers(r.Context(), sessionID, user.ID, req.Answers)
 	if err != nil {
-		switch {
-		case errors.Is(err, exam.ErrSessionNotFound):
-			writeError(w, http.StatusNotFound, "session not found")
-		case errors.Is(err, exam.ErrForbidden):
-			writeError(w, http.StatusForbidden, "forbidden")
-		case errors.Is(err, exam.ErrSessionClosed):
-			writeError(w, http.StatusConflict, "session finished or deadline passed")
-		default:
-			s.logger.Error("save answers failed", "session_id", sessionID, "user_id", user.ID, "err", err)
-			writeError(w, http.StatusInternalServerError, "internal server error")
-		}
+		s.writeExamError(w, err, "save answers", "session_id", sessionID, "user_id", user.ID)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -398,23 +423,14 @@ func (s *Server) handleSaveAnswers(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	user := userFromContext(r.Context())
 	tokenHash := tokenHashFromContext(r.Context())
-	sessionID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || sessionID <= 0 {
+	sessionID, ok := pathID(r)
+	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid session id")
 		return
 	}
-
 	res, err := s.examSvc.Heartbeat(r.Context(), sessionID, user.ID, tokenHash)
 	if err != nil {
-		switch {
-		case errors.Is(err, exam.ErrSessionNotFound):
-			writeError(w, http.StatusNotFound, "session not found")
-		case errors.Is(err, exam.ErrForbidden):
-			writeError(w, http.StatusForbidden, "forbidden")
-		default:
-			s.logger.Error("heartbeat failed", "session_id", sessionID, "user_id", user.ID, "err", err)
-			writeError(w, http.StatusInternalServerError, "internal server error")
-		}
+		s.writeExamError(w, err, "heartbeat", "session_id", sessionID, "user_id", user.ID)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -422,23 +438,14 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSubmitExam(w http.ResponseWriter, r *http.Request) {
 	user := userFromContext(r.Context())
-	sessionID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || sessionID <= 0 {
+	sessionID, ok := pathID(r)
+	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid session id")
 		return
 	}
-
 	res, err := s.examSvc.SubmitExam(r.Context(), sessionID, user.ID)
 	if err != nil {
-		switch {
-		case errors.Is(err, exam.ErrSessionNotFound):
-			writeError(w, http.StatusNotFound, "session not found")
-		case errors.Is(err, exam.ErrForbidden):
-			writeError(w, http.StatusForbidden, "forbidden")
-		default:
-			s.logger.Error("submit exam failed", "session_id", sessionID, "user_id", user.ID, "err", err)
-			writeError(w, http.StatusInternalServerError, "internal server error")
-		}
+		s.writeExamError(w, err, "submit exam", "session_id", sessionID, "user_id", user.ID)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -551,8 +558,4 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
 }

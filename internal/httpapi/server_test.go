@@ -316,8 +316,14 @@ func TestStartExamIdempotentAndNoKunciLeak(t *testing.T) {
 	if resp1.SessionID != resp2.SessionID {
 		t.Fatalf("session_id changed: %d vs %d", resp1.SessionID, resp2.SessionID)
 	}
-	if resp1.DeadlineAt != resp2.DeadlineAt {
-		t.Fatalf("deadline_at changed: %d vs %d", resp1.DeadlineAt, resp2.DeadlineAt)
+	if resp1.Status != store.StatusMenungguSiap || resp1.DeadlineAt != nil || resp1.StartedAt != nil {
+		t.Fatalf("expected menunggu_siap with nil started/deadline before ready, got status=%s started=%v deadline=%v", resp1.Status, resp1.StartedAt, resp1.DeadlineAt)
+	}
+	if resp1.DurasiDetik != 3600 || resp1.RemainingSeconds != 3600 {
+		t.Fatalf("expected durasi_detik=3600 remaining=3600, got %d / %d", resp1.DurasiDetik, resp1.RemainingSeconds)
+	}
+	if resp2.Status != store.StatusMenungguSiap || resp2.DeadlineAt != nil {
+		t.Fatalf("expected idempotent menunggu_siap on second start, got status=%s deadline=%v", resp2.Status, resp2.DeadlineAt)
 	}
 	for i := range resp1.Questions {
 		if resp1.Questions[i].ID != resp2.Questions[i].ID {
@@ -384,13 +390,32 @@ func TestAnswersHeartbeatSubmitAndCrossStudentIsolation(t *testing.T) {
 	_ = json.Unmarshal(recStart.Body.Bytes(), &startResp)
 	sid := startResp.SessionID
 
-	// Student 2 MUST NOT access student 1's session (answers, heartbeat, submit)
+	// Saving answers before /ready MUST be rejected (409 session_not_ready)
 	ansPayload := `{"answers":[{"question_id":1,"jawaban":"A"}]}`
+	reqPreReady := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(ansPayload))
+	reqPreReady.AddCookie(cookie1)
+	recPreReady := httptest.NewRecorder()
+	env.handler.ServeHTTP(recPreReady, reqPreReady)
+	if recPreReady.Code != http.StatusConflict || !strings.Contains(recPreReady.Body.String(), `"session_not_ready"`) {
+		t.Fatalf("expected 409 session_not_ready before /ready, got %d %s", recPreReady.Code, recPreReady.Body.String())
+	}
+
+	// Student 1 calls /ready to start timer
+	reqReady := httptest.NewRequest(http.MethodPost, "/api/sessions/1/ready", nil)
+	reqReady.AddCookie(cookie1)
+	recReady := httptest.NewRecorder()
+	env.handler.ServeHTTP(recReady, reqReady)
+	if recReady.Code != http.StatusOK {
+		t.Fatalf("ready failed: %d %s", recReady.Code, recReady.Body.String())
+	}
+
+	// Student 2 MUST NOT access student 1's session (ready, answers, heartbeat, submit)
 	for _, tc := range []struct {
 		method string
 		path   string
 		body   string
 	}{
+		{http.MethodPost, "/api/sessions/1/ready", ""},
 		{http.MethodPut, "/api/sessions/1/answers", ansPayload},
 		{http.MethodPost, "/api/sessions/1/heartbeat", ""},
 		{http.MethodPost, "/api/sessions/1/submit", ""},
@@ -486,13 +511,22 @@ func TestDeadlineEnforcementAndAutoSubmit(t *testing.T) {
 
 	cookie := env.loginStudent(t, "NIS0001", env.token)
 
-	// Start exam (durasi = 60 menit -> deadline = baseTime + 3600s)
+	// Start exam -> menunggu_siap (timer not started yet)
 	reqStart := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
 	reqStart.AddCookie(cookie)
 	recStart := httptest.NewRecorder()
 	env.handler.ServeHTTP(recStart, reqStart)
 	if recStart.Code != http.StatusOK {
 		t.Fatalf("start failed: %d", recStart.Code)
+	}
+
+	// Ready starts the timer (durasi = 60 menit -> deadline = baseTime + 3600s)
+	reqReady := httptest.NewRequest(http.MethodPost, "/api/sessions/1/ready", nil)
+	reqReady.AddCookie(cookie)
+	recReady := httptest.NewRecorder()
+	env.handler.ServeHTTP(recReady, reqReady)
+	if recReady.Code != http.StatusOK {
+		t.Fatalf("ready failed: %d %s", recReady.Code, recReady.Body.String())
 	}
 
 	// Within 5-second tolerance (deadline + 5s) -> still accepted
@@ -537,13 +571,20 @@ func TestDebugStatsEndpoint(t *testing.T) {
 	env := setupTestEnv(t)
 	cookie := env.loginStudent(t, "NIS0001", env.token)
 
-	// Start exam so active_sessions = 1
+	// Start + ready so active_sessions = 1
 	reqStart := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
 	reqStart.AddCookie(cookie)
 	recStart := httptest.NewRecorder()
 	env.handler.ServeHTTP(recStart, reqStart)
 	if recStart.Code != http.StatusOK {
 		t.Fatalf("start failed: %d", recStart.Code)
+	}
+	reqReady := httptest.NewRequest(http.MethodPost, "/api/sessions/1/ready", nil)
+	reqReady.AddCookie(cookie)
+	recReady := httptest.NewRecorder()
+	env.handler.ServeHTTP(recReady, reqReady)
+	if recReady.Code != http.StatusOK {
+		t.Fatalf("ready failed: %d", recReady.Code)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/debug/stats", nil)
@@ -554,9 +595,9 @@ func TestDebugStatsEndpoint(t *testing.T) {
 	}
 
 	var body struct {
-		ActiveSessions int64                              `json:"active_sessions"`
-		SQLiteSync     string                             `json:"sqlite_sync"`
-		Writer         store.WriterStats                  `json:"writer"`
+		ActiveSessions int64                                `json:"active_sessions"`
+		SQLiteSync     string                               `json:"sqlite_sync"`
+		Writer         store.WriterStats                    `json:"writer"`
 		Endpoints      map[string]metrics.HistogramSnapshot `json:"endpoints"`
 		Memory         struct {
 			AllocMB    float64 `json:"alloc_mb"`
@@ -827,5 +868,84 @@ func TestGladiModeSecurityDashboardAndQR(t *testing.T) {
 	}
 	if !bytes.HasPrefix(recQR.Body.Bytes(), []byte{0x89, 'P', 'N', 'G'}) {
 		t.Fatalf("expected valid PNG header on /qr")
+	}
+}
+
+func TestReadyIdempotentWaitingTimeoutAndExamWindow(t *testing.T) {
+	env := setupTestEnv(t)
+	base := time.Now()
+	cur := base
+	env.examSvc.SetNowFunc(func() time.Time { return cur })
+	env.examSvc.SetWaitingTimeout(30 * time.Minute)
+
+	cookie1 := env.loginStudent(t, "NIS0001", env.token)
+	cookie2 := env.loginStudent(t, "NIS0002", env.token)
+
+	// Student 1 starts -> menunggu_siap; auto-submit must NOT touch it even after 2 hours
+	recS1 := httptest.NewRecorder()
+	reqS1 := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqS1.AddCookie(cookie1)
+	env.handler.ServeHTTP(recS1, reqS1)
+	if recS1.Code != http.StatusOK {
+		t.Fatalf("start 1 failed: %d", recS1.Code)
+	}
+
+	// Ready at base+10s sets deadline = (base+10s) + 3600s; second ready at base+40s returns identical values
+	cur = base.Add(10 * time.Second)
+	recR1 := httptest.NewRecorder()
+	reqR1 := httptest.NewRequest(http.MethodPost, "/api/sessions/1/ready", nil)
+	reqR1.AddCookie(cookie1)
+	env.handler.ServeHTTP(recR1, reqR1)
+	if recR1.Code != http.StatusOK {
+		t.Fatalf("ready 1 failed: %d %s", recR1.Code, recR1.Body.String())
+	}
+	var ready1 exam.ReadyResponse
+	_ = json.Unmarshal(recR1.Body.Bytes(), &ready1)
+	if ready1.Status != store.StatusBerjalan || ready1.StartedAt == nil || ready1.DeadlineAt == nil {
+		t.Fatalf("unexpected ready1: %+v", ready1)
+	}
+	if *ready1.DeadlineAt != *ready1.StartedAt+3600 {
+		t.Fatalf("expected deadline = started + 3600, got %d vs %d", *ready1.DeadlineAt, *ready1.StartedAt)
+	}
+
+	cur = base.Add(40 * time.Second)
+	recR2 := httptest.NewRecorder()
+	reqR2 := httptest.NewRequest(http.MethodPost, "/api/sessions/1/ready", nil)
+	reqR2.AddCookie(cookie1)
+	env.handler.ServeHTTP(recR2, reqR2)
+	var ready2 exam.ReadyResponse
+	_ = json.Unmarshal(recR2.Body.Bytes(), &ready2)
+	if *ready2.StartedAt != *ready1.StartedAt || *ready2.DeadlineAt != *ready1.DeadlineAt {
+		t.Fatalf("ready not idempotent: %+v vs %+v", ready1, ready2)
+	}
+	if ready2.RemainingSeconds != 3570 {
+		t.Fatalf("expected remaining_seconds=3570, got %d", ready2.RemainingSeconds)
+	}
+
+	// Student 2 starts and stays in menunggu_siap; AutoSubmitExpired ignores it, CancelStaleWaiting cancels it after 30m
+	cur = base
+	recS2 := httptest.NewRecorder()
+	reqS2 := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqS2.AddCookie(cookie2)
+	env.handler.ServeHTTP(recS2, reqS2)
+
+	cur = base.Add(31 * time.Minute)
+	autoN, err := env.examSvc.AutoSubmitExpired(context.Background())
+	if err != nil || autoN != 0 {
+		t.Fatalf("auto-submit must not touch menunggu_siap, got n=%d err=%v", autoN, err)
+	}
+	cancelled, err := env.examSvc.CancelStaleWaiting(context.Background())
+	if err != nil || cancelled != 1 {
+		t.Fatalf("expected 1 stale waiting session cancelled, got n=%d err=%v", cancelled, err)
+	}
+
+	// Outside exam window -> start is rejected with 403 exam_not_open
+	cur = base.Add(2 * time.Hour) // exam selesai = base + 1h
+	recClosed := httptest.NewRecorder()
+	reqClosed := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqClosed.AddCookie(cookie2)
+	env.handler.ServeHTTP(recClosed, reqClosed)
+	if recClosed.Code != http.StatusForbidden || !strings.Contains(recClosed.Body.String(), `"exam_not_open"`) {
+		t.Fatalf("expected 403 exam_not_open outside window, got %d %s", recClosed.Code, recClosed.Body.String())
 	}
 }

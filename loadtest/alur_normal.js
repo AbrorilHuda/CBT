@@ -90,6 +90,17 @@ export default function () {
   const sessionID = startData.session_id;
   const questions = startData.questions || [];
 
+  // 2b. Ready: paket soal sudah diterima -> server memulai timer (tanpa ini simpan jawaban ditolak 409).
+  const readyRes = requestWithRetry(
+    'POST',
+    `${BASE_URL}/api/sessions/${sessionID}/ready`,
+    null,
+    { tags: { endpoint: 'ready' } }
+  );
+  if (!check(readyRes, { 'ready status 200': (r) => r && r.status === 200 })) {
+    return;
+  }
+
   // 3. Unduh media soal
   if (FETCH_MEDIA) {
     for (let i = 0; i < questions.length; i++) {

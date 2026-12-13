@@ -11,13 +11,18 @@ import (
 	"cat-aida/internal/store"
 )
 
-const DeadlineToleranceSeconds int64 = 5
+const (
+	DeadlineToleranceSeconds int64 = 5
+	DefaultWaitingTimeout          = 30 * time.Minute
+)
 
 var (
 	ErrExamNotFound    = errors.New("exam not found")
 	ErrSessionNotFound = errors.New("session not found")
 	ErrForbidden       = errors.New("forbidden")
 	ErrSessionClosed   = errors.New("session already finished or deadline passed")
+	ErrSessionNotReady = errors.New("session not ready: call /ready first")
+	ErrExamNotOpen     = errors.New("exam is outside its allowed time window")
 )
 
 // StudentQuestion is the student-facing projection of a question.
@@ -32,32 +37,55 @@ type StudentQuestion struct {
 	Media   string          `json:"media,omitempty"`
 }
 
+func toStudentQuestion(q store.Question) StudentQuestion {
+	var gid *string
+	if q.GroupID.Valid && q.GroupID.String != "" {
+		v := q.GroupID.String
+		gid = &v
+	}
+	return StudentQuestion{
+		ID:      q.ID,
+		Tipe:    q.Tipe,
+		Isi:     q.Isi,
+		Opsi:    json.RawMessage(q.OpsiJSON),
+		Poin:    q.Poin,
+		GroupID: gid,
+		Media:   q.Media,
+	}
+}
+
 type SavedAnswer struct {
 	QuestionID int64  `json:"question_id"`
 	Jawaban    string `json:"jawaban"`
 }
 
+// StartResponse is returned by POST /api/exams/{id}/start. While status is 'menunggu_siap'
+// started_at and deadline_at are null and the timer is NOT running; remaining_seconds then equals durasi_detik.
 type StartResponse struct {
 	SessionID        int64             `json:"session_id"`
 	ExamID           int64             `json:"exam_id"`
 	Judul            string            `json:"judul"`
 	Status           string            `json:"status"`
-	StartedAt        int64             `json:"started_at"`
-	DeadlineAt       int64             `json:"deadline_at"`
+	DurasiDetik      int64             `json:"durasi_detik"`
+	StartedAt        *int64            `json:"started_at"`
+	DeadlineAt       *int64            `json:"deadline_at"`
 	RemainingSeconds int64             `json:"remaining_seconds"`
+	UrutanSoal       []int64           `json:"urutan_soal"`
 	Questions        []StudentQuestion `json:"questions"`
 	Answers          []SavedAnswer     `json:"answers"`
 }
 
 type Service struct {
-	store *store.Store
-	now   func() time.Time
+	store          *store.Store
+	now            func() time.Time
+	waitingTimeout time.Duration
 }
 
 func NewService(st *store.Store) *Service {
 	return &Service{
-		store: st,
-		now:   time.Now,
+		store:          st,
+		now:            time.Now,
+		waitingTimeout: DefaultWaitingTimeout,
 	}
 }
 
@@ -66,7 +94,42 @@ func (s *Service) SetNowFunc(fn func() time.Time) {
 	s.now = fn
 }
 
+// SetWaitingTimeout configures how long a session may stay in 'menunggu_siap' before it is cancelled.
+func (s *Service) SetWaitingTimeout(d time.Duration) {
+	if d > 0 {
+		s.waitingTimeout = d
+	}
+}
+
+func int64Ptr(n int64, valid bool) *int64 {
+	if !valid {
+		return nil
+	}
+	v := n
+	return &v
+}
+
+// remainingSeconds is always computed by the server: the full duration while waiting, the time left to the
+// deadline while running, and 0 otherwise.
+func remainingSeconds(sess *store.ExamSession, durasiDetik, nowUnix int64) int64 {
+	switch sess.Status {
+	case store.StatusMenungguSiap:
+		return durasiDetik
+	case store.StatusBerjalan:
+		if !sess.DeadlineAt.Valid {
+			return 0
+		}
+		if r := sess.DeadlineAt.Int64 - nowUnix; r > 0 {
+			return r
+		}
+	}
+	return 0
+}
+
+func durasiDetik(ex *store.Exam) int64 { return int64(ex.DurasiMenit) * 60 }
+
 // StartExam idempotently creates or resumes an exam session for (examID, userID).
+// A new session starts in 'menunggu_siap' (timer not running) and requires the exam window to be open.
 func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartResponse, error) {
 	ex, err := s.store.GetExamByID(ctx, examID)
 	if err != nil {
@@ -88,6 +151,9 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 
 	nowUnix := s.now().Unix()
 	if sess == nil {
+		if nowUnix < ex.Mulai || nowUnix > ex.Selesai {
+			return nil, ErrExamNotOpen
+		}
 		order, err := ShuffleQuestions(questions)
 		if err != nil {
 			return nil, err
@@ -96,15 +162,12 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 		if err != nil {
 			return nil, fmt.Errorf("marshal question order: %w", err)
 		}
-		newSess := store.ExamSession{
+		sess, err = s.store.CreateExamSession(ctx, store.ExamSession{
 			ExamID:         examID,
 			UserID:         userID,
-			StartedAt:      nowUnix,
-			DeadlineAt:     nowUnix + int64(ex.DurasiMenit)*60,
+			CreatedAt:      nowUnix,
 			UrutanSoalJSON: string(orderBytes),
-			Status:         "berjalan",
-		}
-		sess, err = s.store.CreateExamSession(ctx, newSess)
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -119,27 +182,11 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 	for _, q := range questions {
 		qMap[q.ID] = q
 	}
-
 	orderedQuestions := make([]StudentQuestion, 0, len(order))
 	for _, qid := range order {
-		q, ok := qMap[qid]
-		if !ok {
-			continue
+		if q, ok := qMap[qid]; ok {
+			orderedQuestions = append(orderedQuestions, toStudentQuestion(q))
 		}
-		var gid *string
-		if q.GroupID.Valid && q.GroupID.String != "" {
-			v := q.GroupID.String
-			gid = &v
-		}
-		orderedQuestions = append(orderedQuestions, StudentQuestion{
-			ID:      q.ID,
-			Tipe:    q.Tipe,
-			Isi:     q.Isi,
-			Opsi:    json.RawMessage(q.OpsiJSON),
-			Poin:    q.Poin,
-			GroupID: gid,
-			Media:   q.Media,
-		})
 	}
 
 	saved, err := s.store.ListAnswersBySession(ctx, sess.ID)
@@ -148,15 +195,7 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 	}
 	savedDTO := make([]SavedAnswer, 0, len(saved))
 	for _, a := range saved {
-		savedDTO = append(savedDTO, SavedAnswer{
-			QuestionID: a.QuestionID,
-			Jawaban:    a.Jawaban,
-		})
-	}
-
-	remaining := sess.DeadlineAt - nowUnix
-	if remaining < 0 || sess.Status == "selesai" {
-		remaining = 0
+		savedDTO = append(savedDTO, SavedAnswer{QuestionID: a.QuestionID, Jawaban: a.Jawaban})
 	}
 
 	return &StartResponse{
@@ -164,18 +203,69 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 		ExamID:           sess.ExamID,
 		Judul:            ex.Judul,
 		Status:           sess.Status,
-		StartedAt:        sess.StartedAt,
-		DeadlineAt:       sess.DeadlineAt,
-		RemainingSeconds: remaining,
+		DurasiDetik:      durasiDetik(ex),
+		StartedAt:        int64Ptr(sess.StartedAt.Int64, sess.StartedAt.Valid),
+		DeadlineAt:       int64Ptr(sess.DeadlineAt.Int64, sess.DeadlineAt.Valid),
+		RemainingSeconds: remainingSeconds(sess, durasiDetik(ex), nowUnix),
+		UrutanSoal:       order,
 		Questions:        orderedQuestions,
 		Answers:          savedDTO,
 	}, nil
 }
 
+type ReadyResponse struct {
+	SessionID        int64  `json:"session_id"`
+	Status           string `json:"status"`
+	DurasiDetik      int64  `json:"durasi_detik"`
+	StartedAt        *int64 `json:"started_at"`
+	DeadlineAt       *int64 `json:"deadline_at"`
+	RemainingSeconds int64  `json:"remaining_seconds"`
+	ServerTime       int64  `json:"server_time"`
+}
+
+// Ready starts the exam timer. Idempotent: the first call fixes started_at/deadline_at, later calls return the same values.
+func (s *Service) Ready(ctx context.Context, sessionID, userID int64) (*ReadyResponse, error) {
+	nowUnix := s.now().Unix()
+	sess, err := s.store.MarkSessionReady(ctx, sessionID, userID, nowUnix)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	ex, err := s.store.GetExamByID(ctx, sess.ExamID)
+	if err != nil {
+		return nil, err
+	}
+	return &ReadyResponse{
+		SessionID:        sess.ID,
+		Status:           sess.Status,
+		DurasiDetik:      durasiDetik(ex),
+		StartedAt:        int64Ptr(sess.StartedAt.Int64, sess.StartedAt.Valid),
+		DeadlineAt:       int64Ptr(sess.DeadlineAt.Int64, sess.DeadlineAt.Valid),
+		RemainingSeconds: remainingSeconds(sess, durasiDetik(ex), nowUnix),
+		ServerTime:       nowUnix,
+	}, nil
+}
+
+func mapStoreErr(err error) error {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return ErrSessionNotFound
+	case errors.Is(err, store.ErrForbidden):
+		return ErrForbidden
+	case errors.Is(err, store.ErrSessionClosed):
+		return ErrSessionClosed
+	case errors.Is(err, store.ErrSessionNotReady):
+		return ErrSessionNotReady
+	case errors.Is(err, store.ErrExamNotOpen):
+		return ErrExamNotOpen
+	}
+	return err
+}
+
 type GladiPackResponse struct {
-	ExamID    int64             `json:"exam_id"`
-	Judul     string            `json:"judul"`
-	Questions []StudentQuestion `json:"questions"`
+	ExamID      int64             `json:"exam_id"`
+	Judul       string            `json:"judul"`
+	DurasiDetik int64             `json:"durasi_detik"`
+	Questions   []StudentQuestion `json:"questions"`
 }
 
 // GetGladiPack returns the student-safe question bundle (strictly without `kunci`)
@@ -206,29 +296,26 @@ func (s *Service) GetGladiPack(ctx context.Context, examID int64) (*GladiPackRes
 	if err != nil {
 		return nil, err
 	}
-
 	out := make([]StudentQuestion, 0, len(questions))
 	for _, q := range questions {
-		var gid *string
-		if q.GroupID.Valid && q.GroupID.String != "" {
-			v := q.GroupID.String
-			gid = &v
-		}
-		out = append(out, StudentQuestion{
-			ID:      q.ID,
-			Tipe:    q.Tipe,
-			Isi:     q.Isi,
-			Opsi:    json.RawMessage(q.OpsiJSON),
-			Poin:    q.Poin,
-			GroupID: gid,
-			Media:   q.Media,
-		})
+		out = append(out, toStudentQuestion(q))
 	}
 	return &GladiPackResponse{
-		ExamID:    ex.ID,
-		Judul:     ex.Judul,
-		Questions: out,
+		ExamID:      ex.ID,
+		Judul:       ex.Judul,
+		DurasiDetik: durasiDetik(ex),
+		Questions:   out,
 	}, nil
+}
+
+// GladiDurasiDetik returns the duration (seconds) of the exam used for the rehearsal, so /api/gladi/ready can
+// mimic the real "paket siap" step without creating any session.
+func (s *Service) GladiDurasiDetik(ctx context.Context, examID int64) (int64, error) {
+	pack, err := s.GetGladiPack(ctx, examID)
+	if err != nil {
+		return 0, err
+	}
+	return pack.DurasiDetik, nil
 }
 
 type SaveAnswersResponse struct {
@@ -239,21 +326,9 @@ type SaveAnswersResponse struct {
 func (s *Service) SaveAnswers(ctx context.Context, sessionID, userID int64, items []store.AnswerInput) (*SaveAnswersResponse, error) {
 	saved, remaining, err := s.store.UpsertAnswers(ctx, sessionID, userID, items, s.now().Unix(), DeadlineToleranceSeconds)
 	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrNotFound):
-			return nil, ErrSessionNotFound
-		case errors.Is(err, store.ErrForbidden):
-			return nil, ErrForbidden
-		case errors.Is(err, store.ErrSessionClosed):
-			return nil, ErrSessionClosed
-		default:
-			return nil, err
-		}
+		return nil, mapStoreErr(err)
 	}
-	return &SaveAnswersResponse{
-		Saved:            saved,
-		RemainingSeconds: remaining,
-	}, nil
+	return &SaveAnswersResponse{Saved: saved, RemainingSeconds: remaining}, nil
 }
 
 type HeartbeatResponse struct {
@@ -265,10 +340,7 @@ type HeartbeatResponse struct {
 func (s *Service) Heartbeat(ctx context.Context, sessionID, userID int64, tokenHash string) (*HeartbeatResponse, error) {
 	sess, err := s.store.GetExamSessionByID(ctx, sessionID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, ErrSessionNotFound
-		}
-		return nil, err
+		return nil, mapStoreErr(err)
 	}
 	if sess.UserID != userID {
 		return nil, ErrForbidden
@@ -279,12 +351,16 @@ func (s *Service) Heartbeat(ctx context.Context, sessionID, userID int64, tokenH
 		return nil, err
 	}
 
-	remaining := sess.DeadlineAt - nowUnix
-	if remaining < 0 || sess.Status == "selesai" {
-		remaining = 0
+	var dur int64
+	if sess.Status == store.StatusMenungguSiap {
+		ex, err := s.store.GetExamByID(ctx, sess.ExamID)
+		if err != nil {
+			return nil, err
+		}
+		dur = durasiDetik(ex)
 	}
 	return &HeartbeatResponse{
-		RemainingSeconds: remaining,
+		RemainingSeconds: remainingSeconds(sess, dur, nowUnix),
 		Status:           sess.Status,
 		ServerTime:       nowUnix,
 	}, nil
@@ -299,24 +375,13 @@ type SubmitResponse struct {
 func (s *Service) SubmitExam(ctx context.Context, sessionID, userID int64) (*SubmitResponse, error) {
 	skor, status, err := s.store.SubmitSession(ctx, sessionID, userID, true)
 	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrNotFound):
-			return nil, ErrSessionNotFound
-		case errors.Is(err, store.ErrForbidden):
-			return nil, ErrForbidden
-		default:
-			return nil, err
-		}
+		return nil, mapStoreErr(err)
 	}
-	return &SubmitResponse{
-		SessionID: sessionID,
-		Status:    status,
-		Skor:      skor,
-	}, nil
+	return &SubmitResponse{SessionID: sessionID, Status: status, Skor: skor}, nil
 }
 
-// AutoSubmitExpired finds all running sessions whose deadline (+ tolerance) has passed
-// and submits them via the single batch writer.
+// AutoSubmitExpired finds all RUNNING sessions (timer started) whose deadline (+ tolerance) has passed
+// and submits them via the single batch writer. Sessions in 'menunggu_siap' are never touched here.
 func (s *Service) AutoSubmitExpired(ctx context.Context) (int, error) {
 	cutoff := s.now().Unix() - DeadlineToleranceSeconds
 	ids, err := s.store.ListExpiredRunningSessions(ctx, cutoff)
@@ -336,7 +401,12 @@ func (s *Service) AutoSubmitExpired(ctx context.Context) (int, error) {
 	return submitted, nil
 }
 
-// StartAutoSubmitLoop periodically submits expired sessions until ctx is canceled.
+// CancelStaleWaiting cancels sessions that stayed in 'menunggu_siap' longer than the configured timeout.
+func (s *Service) CancelStaleWaiting(ctx context.Context) (int64, error) {
+	return s.store.DeleteStaleWaitingSessions(ctx, s.now().Add(-s.waitingTimeout).Unix())
+}
+
+// StartAutoSubmitLoop periodically submits expired sessions and cancels stale waiting ones until ctx is canceled.
 func (s *Service) StartAutoSubmitLoop(ctx context.Context, interval time.Duration, logger *slog.Logger) {
 	if interval <= 0 {
 		interval = 5 * time.Second
@@ -357,10 +427,16 @@ func (s *Service) StartAutoSubmitLoop(ctx context.Context, interval time.Duratio
 				if ctx.Err() == nil {
 					logger.Error("auto-submit scan failed", "err", err)
 				}
-				continue
-			}
-			if n > 0 {
+			} else if n > 0 {
 				logger.Info("auto-submitted expired sessions", "count", n)
+			}
+			c, err := s.CancelStaleWaiting(ctx)
+			if err != nil {
+				if ctx.Err() == nil {
+					logger.Error("cancel stale waiting sessions failed", "err", err)
+				}
+			} else if c > 0 {
+				logger.Info("cancelled stale waiting sessions", "count", c)
 			}
 		}
 	}

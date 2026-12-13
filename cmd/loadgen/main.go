@@ -173,7 +173,7 @@ func main() {
 			rng := rand.New(rand.NewSource(time.Now().UnixNano() + int64(idx)*7919))
 
 			if cfg.Scenario == "spike-submit" {
-				time.Sleep(time.Duration(rng.Float64() * 2000) * time.Millisecond)
+				time.Sleep(time.Duration(rng.Float64()*2000) * time.Millisecond)
 			} else if cfg.Stagger > 0 {
 				time.Sleep(time.Duration(rng.Float64() * float64(cfg.Stagger)))
 			}
@@ -210,10 +210,6 @@ func main() {
 			if err != nil || code != http.StatusOK {
 				return
 			}
-			if cfg.Scenario == "spike-start" {
-				return
-			}
-
 			var startOut struct {
 				SessionID int64 `json:"session_id"`
 				Questions []struct {
@@ -223,6 +219,15 @@ func main() {
 			}
 			_ = json.Unmarshal(body, &startOut)
 			if startOut.SessionID == 0 || len(startOut.Questions) == 0 {
+				return
+			}
+
+			// 3. Ready: paket soal sudah diterima, minta server memulai timer.
+			code, _, err = doReq(hc, "ready", http.MethodPost, fmt.Sprintf("/api/sessions/%d/ready", startOut.SessionID), nil)
+			if err != nil || code != http.StatusOK {
+				return
+			}
+			if cfg.Scenario == "spike-start" {
 				return
 			}
 
@@ -336,12 +341,12 @@ func printServerStats(baseURL string) {
 	var body struct {
 		SQLiteSync string `json:"sqlite_sync"`
 		Writer     struct {
-			MaxQueueLen   int64                     `json:"max_queue_len"`
-			AvgBatchSize  float64                   `json:"avg_batch_size"`
-			TotalBatches  int64                     `json:"total_batches"`
-			TotalOps      int64                     `json:"total_ops"`
-			QueueWait     metrics.HistogramSnapshot `json:"queue_wait"`
-			CommitDur     metrics.HistogramSnapshot `json:"commit_duration"`
+			MaxQueueLen  int64                     `json:"max_queue_len"`
+			AvgBatchSize float64                   `json:"avg_batch_size"`
+			TotalBatches int64                     `json:"total_batches"`
+			TotalOps     int64                     `json:"total_ops"`
+			QueueWait    metrics.HistogramSnapshot `json:"queue_wait"`
+			CommitDur    metrics.HistogramSnapshot `json:"commit_duration"`
 		} `json:"writer"`
 		Endpoints map[string]metrics.HistogramSnapshot `json:"endpoints"`
 		Memory    struct {
