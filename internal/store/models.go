@@ -2,6 +2,40 @@ package store
 
 import "database/sql"
 
+// ValidRoles, ValidSessionStatuses, ValidQuestionTypes, and ValidKoreksiStatuses enforce
+// domain values in Go code (replacing brittle SQLite CHECK constraints).
+func ValidRole(role string) bool {
+	switch role {
+	case "murid", "guru", "proktor", "admin":
+		return true
+	}
+	return false
+}
+
+func ValidSessionStatus(status string) bool {
+	switch status {
+	case StatusMenungguSiap, StatusBerjalan, StatusSelesai, StatusMenungguKoreksi:
+		return true
+	}
+	return false
+}
+
+func ValidQuestionType(tipe string) bool {
+	switch tipe {
+	case QuestionTypePG, QuestionTypeEsai, QuestionTypeBenarSalah, QuestionTypePGKompleks, QuestionTypeIsianSingkat, "pg":
+		return true
+	}
+	return false
+}
+
+func ValidKoreksiStatus(st string) bool {
+	switch st {
+	case KoreksiStatusOtomatis, KoreksiStatusMenunggu, KoreksiStatusSelesai:
+		return true
+	}
+	return false
+}
+
 type User struct {
 	ID           int64          `json:"id"`
 	NIS          string         `json:"nis"`

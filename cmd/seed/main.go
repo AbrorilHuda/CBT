@@ -31,7 +31,6 @@ func main() {
 	numEssays := flag.Int("essays", 4, "number of essay questions included in total questions (default 4)")
 	durasi := flag.Int("duration", 90, "exam duration in minutes")
 	tokenFlag := flag.String("token", "", "optional exam token (default: random 6-char)")
-	hmacSecretFlag := flag.String("hmac-secret", "", "optional HMAC secret (default: auto-generated and stored in DB)")
 	adminPassFlag := flag.String("admin-password", "", "admin password (if empty and not -dev, a random 12-char password is generated and printed once)")
 	devMode := flag.Bool("dev", false, "DEV ONLY: create default admin/admin123 and guru1/guru123 accounts")
 	reset := flag.Bool("reset", false, "explicitly wipe existing data before seeding (default false for safety)")
@@ -65,7 +64,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	hmacSecret, err := st.EnsureHMACSecret(ctx, *hmacSecretFlag)
+	// Secret is always generated once and stored in the DB (app_settings) so server and backups stay in sync.
+	hmacSecret, err := st.EnsureHMACSecret(ctx, "")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ensure hmac secret: %v\n", err)
 		os.Exit(1)
