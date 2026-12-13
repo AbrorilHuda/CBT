@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -53,6 +54,7 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /debug/stats", s.handleDebugStats)
 	s.mux.HandleFunc("POST /api/login", s.handleLogin)
 	s.mux.Handle("POST /api/exams/{id}/start", s.requireStudent(http.HandlerFunc(s.handleStartExam)))
 	s.mux.Handle("PUT /api/sessions/{id}/answers", s.requireStudent(http.HandlerFunc(s.handleSaveAnswers)))
@@ -72,6 +74,32 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "ok",
 		"time":   time.Now().Unix(),
+	})
+}
+
+func (s *Server) handleDebugStats(w http.ResponseWriter, r *http.Request) {
+	activeSessions, err := s.store.CountActiveExamSessions(r.Context())
+	if err != nil {
+		s.logger.Error("count active sessions failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"time":            time.Now().Unix(),
+		"sqlite_sync":     s.store.SyncMode(),
+		"active_sessions": activeSessions,
+		"writer":          s.store.WriterStats(),
+		"memory": map[string]any{
+			"alloc_mb":       float64(ms.Alloc) / (1024 * 1024),
+			"heap_inuse_mb":  float64(ms.HeapInuse) / (1024 * 1024),
+			"sys_mb":         float64(ms.Sys) / (1024 * 1024),
+			"num_gc":         ms.NumGC,
+			"goroutines":     runtime.NumGoroutine(),
+		},
 	})
 }
 

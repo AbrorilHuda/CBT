@@ -475,3 +475,47 @@ func TestDeadlineEnforcementAndAutoSubmit(t *testing.T) {
 		t.Fatalf("unexpected auto-submitted session: status=%s skor=%+v", sess.Status, sess.Skor)
 	}
 }
+
+func TestDebugStatsEndpoint(t *testing.T) {
+	env := setupTestEnv(t)
+	cookie := env.loginStudent(t, "NIS0001", env.token)
+
+	// Start exam so active_sessions = 1
+	reqStart := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqStart.AddCookie(cookie)
+	recStart := httptest.NewRecorder()
+	env.handler.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("start failed: %d", recStart.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/debug/stats", nil)
+	rec := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /debug/stats, got %d", rec.Code)
+	}
+
+	var body struct {
+		ActiveSessions int64             `json:"active_sessions"`
+		SQLiteSync     string            `json:"sqlite_sync"`
+		Writer         store.WriterStats `json:"writer"`
+		Memory         struct {
+			AllocMB    float64 `json:"alloc_mb"`
+			SysMB      float64 `json:"sys_mb"`
+			Goroutines int     `json:"goroutines"`
+		} `json:"memory"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode /debug/stats: %v", err)
+	}
+	if body.ActiveSessions != 1 {
+		t.Fatalf("expected active_sessions=1, got %d", body.ActiveSessions)
+	}
+	if body.Writer.TotalOps == 0 || body.Writer.TotalBatches == 0 {
+		t.Fatalf("expected non-zero writer ops/batches, got %+v", body.Writer)
+	}
+	if body.Memory.SysMB <= 0 || body.Memory.Goroutines <= 0 {
+		t.Fatalf("expected positive memory/goroutines, got %+v", body.Memory)
+	}
+}
