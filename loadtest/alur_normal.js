@@ -6,6 +6,7 @@ const VUS = parseInt(__ENV.VUS || '30', 10);
 const TOKEN = __ENV.TOKEN || '';
 const STRESS = __ENV.STRESS === '1' || __ENV.STRESS === 'true';
 const FETCH_MEDIA = __ENV.FETCH_MEDIA !== '0';
+const STAGGER_SEC = parseFloat(__ENV.STAGGER_SEC || '5');
 
 if (!TOKEN) {
   throw new Error('ENV TOKEN wajib diisi (lihat output cmd/seed)');
@@ -24,6 +25,7 @@ export const options = {
     'http_req_duration{endpoint:login}': ['p(95)<500'],
     'http_req_duration{endpoint:start}': ['p(95)<2000'],
     'http_req_duration{endpoint:save_answer}': ['p(95)<200'],
+    'http_req_duration{endpoint:heartbeat}': ['p(95)<500'],
     'http_req_duration{endpoint:submit}': ['p(95)<1000'],
     'http_req_failed': ['rate<0.001'],
   },
@@ -40,6 +42,9 @@ function randomBetween(min, max) {
 }
 
 export default function () {
+  if (STAGGER_SEC > 0) {
+    sleep(Math.random() * STAGGER_SEC);
+  }
   const nis = formatNIS(__VU);
   const jsonHeaders = { 'Content-Type': 'application/json' };
 
