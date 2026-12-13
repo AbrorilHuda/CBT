@@ -1342,3 +1342,157 @@ func TestSeqOutOfOrderAtomicSubmitAndRevokedSessionCodes(t *testing.T) {
 		t.Fatalf("expected 401 session_released after proktor release, got %d %s", recRelErr.Code, recRelErr.Body.String())
 	}
 }
+
+func TestMeLogoutExamInfoAndMediaManifest(t *testing.T) {
+	env := setupTestEnv(t)
+
+	inlineBytes := []byte("INLINE-IMG-PAYLOAD-12345")
+	opsiBytes := []byte("OPSI-IMG-PAYLOAD-6789012345")
+	if err := os.WriteFile(filepath.Join(env.media, "inline-1.webp"), inlineBytes, 0o644); err != nil {
+		t.Fatalf("write inline media: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(env.media, "opsi-a.webp"), opsiBytes, 0o644); err != nil {
+		t.Fatalf("write opsi media: %v", err)
+	}
+
+	// Set exam aturan and update question 2 with inline media + option media + XSS attempt
+	_, err := env.st.WriteDB().Exec(`UPDATE exams SET aturan = '<p>Kerjakan jujur.</p><script>bad()</script>' WHERE id = ?`, env.examID)
+	if err != nil {
+		t.Fatalf("update exam aturan: %v", err)
+	}
+	_, err = env.st.WriteDB().Exec(
+		`UPDATE questions SET isi = ?, opsi_json = ? WHERE exam_id = ? AND id = 2`,
+		`<p>Rumus \(x^2\) <img src="/media/inline-1.webp" onerror="alert(1)"></p><script>xss()</script>`,
+		`[{"kode":"A","teks":"<p>Gambar <img src=\"/media/opsi-a.webp\"></p><script>no()</script>"},{"kode":"B","teks":"Opsi B"}]`,
+		env.examID,
+	)
+	if err != nil {
+		t.Fatalf("update question 2: %v", err)
+	}
+	env.examSvc.InvalidateExamCache(env.examID)
+
+	// 1. Login returns exam info (sanitized aturan)
+	loginBody := `{"nis":"NIS0001","pin":"` + env.pins["NIS0001"] + `","token_ujian":"` + env.token + `","device_id":"dev-me-1"}`
+	recLogin := httptest.NewRecorder()
+	reqLogin := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(loginBody))
+	env.handler.ServeHTTP(recLogin, reqLogin)
+	if recLogin.Code != http.StatusOK {
+		t.Fatalf("login failed: %d %s", recLogin.Code, recLogin.Body.String())
+	}
+	var loginOut struct {
+		ExamID int64         `json:"exam_id"`
+		Exam   exam.ExamInfo `json:"exam"`
+	}
+	if err := json.Unmarshal(recLogin.Body.Bytes(), &loginOut); err != nil {
+		t.Fatalf("unmarshal login: %v", err)
+	}
+	if loginOut.Exam.ID != env.examID || loginOut.Exam.DurasiDetik != 3600 || !strings.Contains(loginOut.Exam.Aturan, "Kerjakan jujur.") || strings.Contains(loginOut.Exam.Aturan, "<script") {
+		t.Fatalf("unexpected login exam info: %+v", loginOut.Exam)
+	}
+	cookie := recLogin.Result().Cookies()[0]
+
+	// 2. GET /api/me before /start -> exam present, session absent
+	recMe1 := httptest.NewRecorder()
+	reqMe1 := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	reqMe1.AddCookie(cookie)
+	env.handler.ServeHTTP(recMe1, reqMe1)
+	if recMe1.Code != http.StatusOK {
+		t.Fatalf("GET /api/me failed: %d %s", recMe1.Code, recMe1.Body.String())
+	}
+	var me1 struct {
+		User struct {
+			NIS string `json:"nis"`
+		} `json:"user"`
+		ExamID     int64                  `json:"exam_id"`
+		Exam       *exam.ExamInfo         `json:"exam"`
+		Session    *exam.MeSessionSummary `json:"session"`
+		ServerTime int64                  `json:"server_time"`
+	}
+	_ = json.Unmarshal(recMe1.Body.Bytes(), &me1)
+	if me1.User.NIS != "NIS0001" || me1.ExamID != env.examID || me1.Exam == nil || me1.Session != nil || me1.ServerTime <= 0 {
+		t.Fatalf("unexpected /api/me before start: %+v", me1)
+	}
+
+	// 3. POST /start returns sanitized HTML + media_manifest with byte sizes
+	recStart := httptest.NewRecorder()
+	reqStart := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqStart.AddCookie(cookie)
+	env.handler.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("start failed: %d %s", recStart.Code, recStart.Body.String())
+	}
+	startRaw := recStart.Body.String()
+	if strings.Contains(startRaw, "<script") || strings.Contains(startRaw, "onerror") {
+		t.Fatalf("unsanitized HTML leaked in start response: %s", startRaw)
+	}
+	var startOut exam.StartResponse
+	_ = json.Unmarshal(recStart.Body.Bytes(), &startOut)
+	manifestMap := make(map[string]int64)
+	for _, m := range startOut.MediaManifest {
+		manifestMap[m.Name] = m.Bytes
+	}
+	if manifestMap["soal-01.webp"] != int64(len("RIFF0000WEBPdummydata")) ||
+		manifestMap["inline-1.webp"] != int64(len(inlineBytes)) ||
+		manifestMap["opsi-a.webp"] != int64(len(opsiBytes)) {
+		t.Fatalf("unexpected media_manifest: %+v", startOut.MediaManifest)
+	}
+
+	// 4. GET /api/me after /start -> session waiting; after /ready -> session running
+	recMe2 := httptest.NewRecorder()
+	reqMe2 := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	reqMe2.AddCookie(cookie)
+	env.handler.ServeHTTP(recMe2, reqMe2)
+	var me2 struct {
+		Session *exam.MeSessionSummary `json:"session"`
+	}
+	_ = json.Unmarshal(recMe2.Body.Bytes(), &me2)
+	if me2.Session == nil || me2.Session.Status != store.StatusMenungguSiap || me2.Session.RemainingSeconds != 3600 {
+		t.Fatalf("unexpected /api/me after start: %+v", me2.Session)
+	}
+
+	recReady := httptest.NewRecorder()
+	reqReady := httptest.NewRequest(http.MethodPost, "/api/sessions/1/ready", nil)
+	reqReady.AddCookie(cookie)
+	env.handler.ServeHTTP(recReady, reqReady)
+	if recReady.Code != http.StatusOK {
+		t.Fatalf("ready failed: %d", recReady.Code)
+	}
+
+	recMe3 := httptest.NewRecorder()
+	reqMe3 := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	reqMe3.AddCookie(cookie)
+	env.handler.ServeHTTP(recMe3, reqMe3)
+	var me3 struct {
+		Session *exam.MeSessionSummary `json:"session"`
+	}
+	_ = json.Unmarshal(recMe3.Body.Bytes(), &me3)
+	if me3.Session == nil || me3.Session.Status != store.StatusBerjalan || me3.Session.StartedAt == nil || me3.Session.RemainingSeconds <= 0 {
+		t.Fatalf("unexpected /api/me after ready: %+v", me3.Session)
+	}
+
+	// 5. POST /api/logout revokes cookie and clears cookie header
+	recOut := httptest.NewRecorder()
+	reqOut := httptest.NewRequest(http.MethodPost, "/api/logout", nil)
+	reqOut.AddCookie(cookie)
+	env.handler.ServeHTTP(recOut, reqOut)
+	if recOut.Code != http.StatusOK || !strings.Contains(recOut.Body.String(), `"logged_out":true`) {
+		t.Fatalf("logout failed: %d %s", recOut.Code, recOut.Body.String())
+	}
+
+	recAfter := httptest.NewRecorder()
+	reqAfter := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	reqAfter.AddCookie(cookie)
+	env.handler.ServeHTTP(recAfter, reqAfter)
+	if recAfter.Code != http.StatusUnauthorized || strings.Contains(recAfter.Body.String(), "session_replaced") || strings.Contains(recAfter.Body.String(), "session_released") {
+		t.Fatalf("expected plain 401 unauthorized after logout, got %d %s", recAfter.Code, recAfter.Body.String())
+	}
+
+	// After logout, another device can log in immediately without 409 needs_release
+	loginBody2 := `{"nis":"NIS0001","pin":"` + env.pins["NIS0001"] + `","token_ujian":"` + env.token + `","device_id":"dev-me-2"}`
+	recLogin2 := httptest.NewRecorder()
+	reqLogin2 := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(loginBody2))
+	env.handler.ServeHTTP(recLogin2, reqLogin2)
+	if recLogin2.Code != http.StatusOK {
+		t.Fatalf("expected login from another device to succeed after logout, got %d %s", recLogin2.Code, recLogin2.Body.String())
+	}
+}

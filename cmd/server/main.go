@@ -417,6 +417,7 @@ func startServerApp(pc parsedConfig, consoleInteractive bool) (*serverApp, error
 	examSvc := exam.NewService(st)
 	examSvc.SetWaitingTimeout(pc.waitingTimeout)
 	examSvc.SetMaxEssayLen(cfg.MaxEssayLen)
+	examSvc.SetMediaDir(cfg.MediaDir)
 
 	adminCIDRList, err := httpapi.ParseAdminCIDRs(cfg.AdminCIDRs)
 	if err != nil {

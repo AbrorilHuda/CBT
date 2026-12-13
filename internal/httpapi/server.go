@@ -107,6 +107,9 @@ func NewServer(st *store.Store, authSvc *auth.Service, examSvc *exam.Service, op
 	if backupKeep <= 0 {
 		backupKeep = store.DefaultBackupKeep
 	}
+	if examSvc != nil && opts.MediaDir != "" {
+		examSvc.SetMediaDir(opts.MediaDir)
+	}
 	s := &Server{
 		authSvc:        authSvc,
 		examSvc:        examSvc,
@@ -145,6 +148,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /debug/stats", s.instrument("debug_stats", http.HandlerFunc(s.handleDebugStats)))
 	s.mux.Handle("POST /debug/stats/reset", s.instrument("debug_stats_reset", http.HandlerFunc(s.handleDebugStatsReset)))
 	s.mux.Handle("POST /api/login", s.instrument("login", http.HandlerFunc(s.handleLogin)))
+	s.mux.Handle("GET /api/me", s.instrument("me", s.requireAuth(http.HandlerFunc(s.handleMe))))
+	s.mux.Handle("POST /api/logout", s.instrument("logout", s.requireAuth(http.HandlerFunc(s.handleLogout))))
 	s.mux.Handle("POST /api/exams/{id}/start", s.instrument("start", s.requireStudent(http.HandlerFunc(s.handleStartExam))))
 	s.mux.Handle("PUT /api/sessions/{id}/answers", s.instrument("save_answer", s.requireStudent(http.HandlerFunc(s.handleSaveAnswers))))
 	s.mux.Handle("POST /api/sessions/{id}/ready", s.instrument("ready", s.requireStudent(http.HandlerFunc(s.handleReady))))
@@ -335,7 +340,65 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if res.ExamID > 0 {
 		payload["exam_id"] = res.ExamID
 	}
+	if res.Exam != nil {
+		payload["exam"] = exam.ToExamInfo(res.Exam)
+	}
 	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	user := userFromContext(r.Context())
+	authSess := authSessionFromContext(r.Context())
+	var examID int64
+	if authSess != nil {
+		examID = authSess.ExamID
+	}
+	examInfo, sessSummary, serverTime, err := s.examSvc.GetMeExamAndSession(r.Context(), examID, user.ID)
+	if err != nil {
+		s.logger.Error("get /api/me failed", "user_id", user.ID, "exam_id", examID, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	payload := map[string]any{
+		"user": map[string]any{
+			"id":   user.ID,
+			"nis":  user.NIS,
+			"nama": user.Nama,
+			"role": user.Role,
+		},
+		"server_time": serverTime,
+	}
+	if examID > 0 {
+		payload["exam_id"] = examID
+	}
+	if examInfo != nil {
+		payload["exam"] = examInfo
+	}
+	if sessSummary != nil {
+		payload["session"] = sessSummary
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	user := userFromContext(r.Context())
+	authSess := authSessionFromContext(r.Context())
+	if authSess != nil {
+		if err := s.authSvc.Logout(r.Context(), authSess.TokenHash, user.ID); err != nil {
+			s.logger.Error("logout failed", "user_id", user.ID, "err", err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     auth.CookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"logged_out": true})
 }
 
 func (s *Server) handleProktorRelease(w http.ResponseWriter, r *http.Request) {

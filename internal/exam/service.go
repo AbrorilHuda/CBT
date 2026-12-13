@@ -52,9 +52,17 @@ func toStudentQuestion(q store.Question, maxEssayLen int) StudentQuestion {
 		tipe = store.QuestionTypePG
 	}
 	var opsi json.RawMessage
+	var cleanOpsi string
 	if tipe != store.QuestionTypeEsai && q.OpsiJSON != "" && q.OpsiJSON != "[]" && q.OpsiJSON != "null" {
-		opsi = json.RawMessage(q.OpsiJSON)
+		if sanitized, err := SanitizeOptionsJSON(q.OpsiJSON); err == nil {
+			cleanOpsi = sanitized
+			opsi = json.RawMessage(sanitized)
+		} else {
+			cleanOpsi = q.OpsiJSON
+			opsi = json.RawMessage(q.OpsiJSON)
+		}
 	}
+	_ = cleanOpsi
 	maxLen := 0
 	if tipe == store.QuestionTypeEsai {
 		maxLen = maxEssayLen
@@ -62,11 +70,11 @@ func toStudentQuestion(q store.Question, maxEssayLen int) StudentQuestion {
 	return StudentQuestion{
 		ID:        q.ID,
 		Tipe:      tipe,
-		Isi:       q.Isi,
+		Isi:       SanitizeQuestionHTML(q.Isi),
 		Opsi:      opsi,
 		Poin:      q.Poin,
 		GroupID:   gid,
-		Media:     q.Media,
+		Media:     NormalizeMediaName(q.Media),
 		MaxLength: maxLen,
 	}
 }
@@ -77,20 +85,62 @@ type SavedAnswer struct {
 	Seq        int64  `json:"seq"`
 }
 
+// MediaManifestItem describes a media asset referenced by an exam bundle (column, inline HTML, or options).
+type MediaManifestItem struct {
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+}
+
+// ExamInfo holds exam metadata for the student instruction screen (login & /api/me).
+type ExamInfo struct {
+	ID          int64  `json:"id"`
+	Judul       string `json:"judul"`
+	DurasiDetik int64  `json:"durasi_detik"`
+	Aturan      string `json:"aturan"`
+	Mulai       int64  `json:"mulai"`
+	Selesai     int64  `json:"selesai"`
+}
+
+// ToExamInfo builds a sanitized student-safe ExamInfo DTO.
+func ToExamInfo(ex *store.Exam) ExamInfo {
+	if ex == nil {
+		return ExamInfo{}
+	}
+	return ExamInfo{
+		ID:          ex.ID,
+		Judul:       ex.Judul,
+		DurasiDetik: durasiDetik(ex),
+		Aturan:      SanitizeQuestionHTML(ex.Aturan),
+		Mulai:       ex.Mulai,
+		Selesai:     ex.Selesai,
+	}
+}
+
+// MeSessionSummary describes a student's existing exam session on GET /api/me.
+type MeSessionSummary struct {
+	SessionID        int64  `json:"session_id"`
+	Status           string `json:"status"`
+	StartedAt        *int64 `json:"started_at"`
+	DeadlineAt       *int64 `json:"deadline_at"`
+	RemainingSeconds int64  `json:"remaining_seconds"`
+}
+
 // StartResponse is returned by POST /api/exams/{id}/start. While status is 'menunggu_siap'
 // started_at and deadline_at are null and the timer is NOT running; remaining_seconds then equals durasi_detik.
+// Questions are already ordered in the student's shuffled sequence; urutan_soal is provided for reference only.
 type StartResponse struct {
-	SessionID        int64             `json:"session_id"`
-	ExamID           int64             `json:"exam_id"`
-	Judul            string            `json:"judul"`
-	Status           string            `json:"status"`
-	DurasiDetik      int64             `json:"durasi_detik"`
-	StartedAt        *int64            `json:"started_at"`
-	DeadlineAt       *int64            `json:"deadline_at"`
-	RemainingSeconds int64             `json:"remaining_seconds"`
-	UrutanSoal       []int64           `json:"urutan_soal"`
-	Questions        []StudentQuestion `json:"questions"`
-	Answers          []SavedAnswer     `json:"answers"`
+	SessionID        int64               `json:"session_id"`
+	ExamID           int64               `json:"exam_id"`
+	Judul            string              `json:"judul"`
+	Status           string              `json:"status"`
+	DurasiDetik      int64               `json:"durasi_detik"`
+	StartedAt        *int64              `json:"started_at"`
+	DeadlineAt       *int64              `json:"deadline_at"`
+	RemainingSeconds int64               `json:"remaining_seconds"`
+	UrutanSoal       []int64             `json:"urutan_soal"`
+	Questions        []StudentQuestion   `json:"questions"`
+	MediaManifest    []MediaManifestItem `json:"media_manifest"`
+	Answers          []SavedAnswer       `json:"answers"`
 }
 
 type Service struct {
@@ -98,6 +148,7 @@ type Service struct {
 	now            func() time.Time
 	waitingTimeout time.Duration
 	maxEssayLen    int
+	mediaDir       string
 	cache          *examCache
 }
 
@@ -129,6 +180,46 @@ func (s *Service) SetMaxEssayLen(n int) {
 		s.maxEssayLen = n
 		s.InvalidateExamCache(0)
 	}
+}
+
+// SetMediaDir configures the media directory used to compute byte sizes in media_manifest.
+func (s *Service) SetMediaDir(dir string) {
+	if dir != s.mediaDir {
+		s.mediaDir = dir
+		s.InvalidateExamCache(0)
+	}
+}
+
+// GetMeExamAndSession loads the exam info and optional existing student session for GET /api/me.
+func (s *Service) GetMeExamAndSession(ctx context.Context, examID, userID int64) (*ExamInfo, *MeSessionSummary, int64, error) {
+	nowUnix := s.now().Unix()
+	if examID <= 0 {
+		return nil, nil, nowUnix, nil
+	}
+	bundle, err := s.loadExamBundle(ctx, examID)
+	if err != nil {
+		if errors.Is(err, ErrExamNotFound) {
+			return nil, nil, nowUnix, nil
+		}
+		return nil, nil, nowUnix, err
+	}
+	info := ToExamInfo(&bundle.exam)
+
+	sess, err := s.store.GetExamSession(ctx, examID, userID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return &info, nil, nowUnix, nil
+		}
+		return nil, nil, nowUnix, err
+	}
+	summary := &MeSessionSummary{
+		SessionID:        sess.ID,
+		Status:           sess.Status,
+		StartedAt:        int64Ptr(sess.StartedAt.Int64, sess.StartedAt.Valid),
+		DeadlineAt:       int64Ptr(sess.DeadlineAt.Int64, sess.DeadlineAt.Valid),
+		RemainingSeconds: remainingSeconds(sess, durasiDetik(&bundle.exam), nowUnix),
+	}
+	return &info, summary, nowUnix, nil
 }
 
 func int64Ptr(n int64, valid bool) *int64 {
@@ -229,6 +320,7 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 		RemainingSeconds: remainingSeconds(sess, durasiDetik(ex), nowUnix),
 		UrutanSoal:       order,
 		Questions:        orderedQuestions,
+		MediaManifest:    bundle.mediaManifest,
 		Answers:          savedDTO,
 	}, nil
 }
@@ -286,10 +378,11 @@ func mapStoreErr(err error) error {
 }
 
 type GladiPackResponse struct {
-	ExamID      int64             `json:"exam_id"`
-	Judul       string            `json:"judul"`
-	DurasiDetik int64             `json:"durasi_detik"`
-	Questions   []StudentQuestion `json:"questions"`
+	ExamID        int64               `json:"exam_id"`
+	Judul         string              `json:"judul"`
+	DurasiDetik   int64               `json:"durasi_detik"`
+	Questions     []StudentQuestion   `json:"questions"`
+	MediaManifest []MediaManifestItem `json:"media_manifest"`
 }
 
 // GetGladiPackEncoded returns the cached pre-encoded (and optionally pre-gzipped) gladi bundle.
