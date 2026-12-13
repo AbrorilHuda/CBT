@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -306,5 +307,171 @@ func TestStartExamGzipAndMediaCache(t *testing.T) {
 	}
 	if !strings.Contains(mRec.Header().Get("Cache-Control"), "max-age=") {
 		t.Fatalf("expected Cache-Control header on media, got %q", mRec.Header().Get("Cache-Control"))
+	}
+}
+
+func TestAnswersHeartbeatSubmitAndCrossStudentIsolation(t *testing.T) {
+	env := setupTestEnv(t)
+	cookie1 := env.loginStudent(t, "NIS0001", env.token)
+	cookie2 := env.loginStudent(t, "NIS0002", env.token)
+
+	// Student 1 starts exam
+	reqStart := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqStart.AddCookie(cookie1)
+	recStart := httptest.NewRecorder()
+	env.handler.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("start failed: %d", recStart.Code)
+	}
+	var startResp exam.StartResponse
+	_ = json.Unmarshal(recStart.Body.Bytes(), &startResp)
+	sid := startResp.SessionID
+
+	// Student 2 MUST NOT access student 1's session (answers, heartbeat, submit)
+	ansPayload := `{"answers":[{"question_id":1,"jawaban":"A"}]}`
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPut, "/api/sessions/1/answers", ansPayload},
+		{http.MethodPost, "/api/sessions/1/heartbeat", ""},
+		{http.MethodPost, "/api/sessions/1/submit", ""},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.AddCookie(cookie2)
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for student 2 on %s %s, got %d", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Student 1 saves 6 correct answers ('A') and 2 wrong answers ('B')
+	var items []store.AnswerInput
+	for i := int64(1); i <= 6; i++ {
+		items = append(items, store.AnswerInput{QuestionID: i, Jawaban: "A"})
+	}
+	for i := int64(7); i <= 8; i++ {
+		items = append(items, store.AnswerInput{QuestionID: i, Jawaban: "B"})
+	}
+	saveBody, _ := json.Marshal(map[string]any{"answers": items})
+	reqSave := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", bytes.NewReader(saveBody))
+	reqSave.AddCookie(cookie1)
+	recSave := httptest.NewRecorder()
+	env.handler.ServeHTTP(recSave, reqSave)
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("save answers failed: %d %s", recSave.Code, recSave.Body.String())
+	}
+	var saveResp exam.SaveAnswersResponse
+	_ = json.Unmarshal(recSave.Body.Bytes(), &saveResp)
+	if saveResp.Saved != 8 {
+		t.Fatalf("expected saved=8, got %d", saveResp.Saved)
+	}
+
+	// Resume via /start returns saved answers
+	reqResume := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqResume.AddCookie(cookie1)
+	recResume := httptest.NewRecorder()
+	env.handler.ServeHTTP(recResume, reqResume)
+	var resumeResp exam.StartResponse
+	_ = json.Unmarshal(recResume.Body.Bytes(), &resumeResp)
+	if len(resumeResp.Answers) != 8 {
+		t.Fatalf("expected 8 resumed answers, got %d", len(resumeResp.Answers))
+	}
+
+	// Heartbeat works and returns remaining_seconds
+	reqHB := httptest.NewRequest(http.MethodPost, "/api/sessions/1/heartbeat", nil)
+	reqHB.AddCookie(cookie1)
+	recHB := httptest.NewRecorder()
+	env.handler.ServeHTTP(recHB, reqHB)
+	if recHB.Code != http.StatusOK {
+		t.Fatalf("heartbeat failed: %d %s", recHB.Code, recHB.Body.String())
+	}
+	var hbResp exam.HeartbeatResponse
+	_ = json.Unmarshal(recHB.Body.Bytes(), &hbResp)
+	if hbResp.RemainingSeconds <= 0 || hbResp.Status != "berjalan" {
+		t.Fatalf("unexpected heartbeat response: %+v", hbResp)
+	}
+
+	// Submit is idempotent and scores 6 * 10 = 60
+	for attempt := 1; attempt <= 2; attempt++ {
+		reqSub := httptest.NewRequest(http.MethodPost, "/api/sessions/1/submit", nil)
+		reqSub.AddCookie(cookie1)
+		recSub := httptest.NewRecorder()
+		env.handler.ServeHTTP(recSub, reqSub)
+		if recSub.Code != http.StatusOK {
+			t.Fatalf("submit attempt %d failed: %d %s", attempt, recSub.Code, recSub.Body.String())
+		}
+		var subResp exam.SubmitResponse
+		_ = json.Unmarshal(recSub.Body.Bytes(), &subResp)
+		if subResp.SessionID != sid || subResp.Status != "selesai" || subResp.Skor != 60 {
+			t.Fatalf("submit attempt %d unexpected: %+v", attempt, subResp)
+		}
+	}
+
+	// Saving answers after submit must be rejected (409)
+	reqLate := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(ansPayload))
+	reqLate.AddCookie(cookie1)
+	recLate := httptest.NewRecorder()
+	env.handler.ServeHTTP(recLate, reqLate)
+	if recLate.Code != http.StatusConflict {
+		t.Fatalf("expected 409 saving answers after submit, got %d", recLate.Code)
+	}
+}
+
+func TestDeadlineEnforcementAndAutoSubmit(t *testing.T) {
+	env := setupTestEnv(t)
+
+	baseTime := time.Now()
+	curTime := baseTime
+	env.examSvc.SetNowFunc(func() time.Time { return curTime })
+
+	cookie := env.loginStudent(t, "NIS0001", env.token)
+
+	// Start exam (durasi = 60 menit -> deadline = baseTime + 3600s)
+	reqStart := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqStart.AddCookie(cookie)
+	recStart := httptest.NewRecorder()
+	env.handler.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("start failed: %d", recStart.Code)
+	}
+
+	// Within 5-second tolerance (deadline + 5s) -> still accepted
+	curTime = baseTime.Add(3605 * time.Second)
+	reqTol := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(`{"answers":[{"question_id":1,"jawaban":"A"},{"question_id":2,"jawaban":"A"}]}`))
+	reqTol.AddCookie(cookie)
+	recTol := httptest.NewRecorder()
+	env.handler.ServeHTTP(recTol, reqTol)
+	if recTol.Code != http.StatusOK {
+		t.Fatalf("expected 200 within 5s tolerance, got %d: %s", recTol.Code, recTol.Body.String())
+	}
+
+	// Past 5-second tolerance (deadline + 6s) -> rejected with 409
+	curTime = baseTime.Add(3606 * time.Second)
+	reqLate := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(`{"answers":[{"question_id":3,"jawaban":"A"}]}`))
+	reqLate.AddCookie(cookie)
+	recLate := httptest.NewRecorder()
+	env.handler.ServeHTTP(recLate, reqLate)
+	if recLate.Code != http.StatusConflict {
+		t.Fatalf("expected 409 past deadline+5s, got %d", recLate.Code)
+	}
+
+	// Auto-submit expired sessions grades the 2 correct answers (skor = 20)
+	submitted, err := env.examSvc.AutoSubmitExpired(context.Background())
+	if err != nil {
+		t.Fatalf("AutoSubmitExpired: %v", err)
+	}
+	if submitted != 1 {
+		t.Fatalf("expected 1 auto-submitted session, got %d", submitted)
+	}
+
+	sess, err := env.st.GetExamSessionByID(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if sess.Status != "selesai" || !sess.Skor.Valid || sess.Skor.Float64 != 20 {
+		t.Fatalf("unexpected auto-submitted session: status=%s skor=%+v", sess.Status, sess.Skor)
 	}
 }

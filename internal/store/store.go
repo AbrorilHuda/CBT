@@ -17,18 +17,25 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound      = errors.New("not found")
+	ErrForbidden     = errors.New("forbidden")
+	ErrSessionClosed = errors.New("session already finished or deadline passed")
+)
 
 type Config struct {
 	DBPath           string
 	SyncMode         string // "normal" or "full"
 	BusyTimeoutMs    int
 	ReadMaxOpenConns int
+	BatchSize        int
+	BatchInterval    time.Duration
 }
 
 type Store struct {
 	writeDB  *sql.DB
 	readDB   *sql.DB
+	writer   *BatchWriter
 	syncMode string
 }
 
@@ -112,11 +119,16 @@ func Open(cfg Config) (*Store, error) {
 	return &Store{
 		writeDB:  writeDB,
 		readDB:   readDB,
+		writer:   NewBatchWriter(writeDB, cfg.BatchSize, cfg.BatchInterval, 8192),
 		syncMode: syncMode,
 	}, nil
 }
 
 func (s *Store) Close() error {
+	// Flush all pending writes in the batch writer before closing DB handles.
+	if s.writer != nil {
+		s.writer.Close()
+	}
 	var errs []error
 	if s.readDB != nil {
 		if err := s.readDB.Close(); err != nil {
@@ -129,6 +141,13 @@ func (s *Store) Close() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (s *Store) WriterStats() WriterStats {
+	if s.writer == nil {
+		return WriterStats{}
+	}
+	return s.writer.Stats()
 }
 
 func (s *Store) SyncMode() string {
@@ -357,55 +376,175 @@ func (s *Store) CountActiveExamSessions(ctx context.Context) (int64, error) {
 	return count, err
 }
 
-// --- Write queries (routed via single writer; upgraded to batch writer in Tahap 2) ---
-
-func (s *Store) ReplaceAuthSession(ctx context.Context, sess AuthSession) error {
-	tx, err := s.writeDB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id = ?`, sess.UserID); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO auth_sessions (token_hash, user_id, perangkat, created_at, last_seen) VALUES (?, ?, ?, ?, ?)`,
-		sess.TokenHash, sess.UserID, sess.Perangkat, sess.CreatedAt, sess.LastSeen,
-	); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	return tx.Commit()
-}
-
-// CreateExamSession inserts an exam session idempotently. If (exam_id, user_id) already exists,
-// it returns the existing session without modifying urutan_soal_json or deadline_at.
-func (s *Store) CreateExamSession(ctx context.Context, sess ExamSession) (*ExamSession, error) {
-	tx, err := s.writeDB.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	_, err = tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO exam_sessions (exam_id, user_id, started_at, deadline_at, urutan_soal_json, status)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		sess.ExamID, sess.UserID, sess.StartedAt, sess.DeadlineAt, sess.UrutanSoalJSON, sess.Status,
+func (s *Store) ListExpiredRunningSessions(ctx context.Context, cutoffUnix int64) ([]int64, error) {
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id FROM exam_sessions WHERE status = 'berjalan' AND deadline_at <= ? ORDER BY deadline_at ASC`,
+		cutoffUnix,
 	)
 	if err != nil {
-		_ = tx.Rollback()
 		return nil, err
 	}
+	defer rows.Close()
+
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// --- Write queries (ALL routed through single-goroutine BatchWriter) ---
+
+func (s *Store) ReplaceAuthSession(ctx context.Context, sess AuthSession) error {
+	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM auth_sessions WHERE user_id = ?`, sess.UserID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(
+			`INSERT INTO auth_sessions (token_hash, user_id, perangkat, created_at, last_seen) VALUES (?, ?, ?, ?, ?)`,
+			sess.TokenHash, sess.UserID, sess.Perangkat, sess.CreatedAt, sess.LastSeen,
+		)
+		return err
+	})
+}
+
+func (s *Store) UpdateLastSeen(ctx context.Context, tokenHash string, nowUnix int64) error {
+	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE auth_sessions SET last_seen = ? WHERE token_hash = ?`, nowUnix, tokenHash)
+		return err
+	})
+}
+
+// CreateExamSession inserts an exam session idempotently via BatchWriter.
+// If (exam_id, user_id) already exists, returns the existing session unchanged.
+func (s *Store) CreateExamSession(ctx context.Context, sess ExamSession) (*ExamSession, error) {
 	var out ExamSession
-	err = tx.QueryRowContext(ctx,
-		`SELECT id, exam_id, user_id, started_at, deadline_at, urutan_soal_json, status, skor
-		 FROM exam_sessions WHERE exam_id = ? AND user_id = ?`,
-		sess.ExamID, sess.UserID,
-	).Scan(&out.ID, &out.ExamID, &out.UserID, &out.StartedAt, &out.DeadlineAt, &out.UrutanSoalJSON, &out.Status, &out.Skor)
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(
+			`INSERT OR IGNORE INTO exam_sessions (exam_id, user_id, started_at, deadline_at, urutan_soal_json, status)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			sess.ExamID, sess.UserID, sess.StartedAt, sess.DeadlineAt, sess.UrutanSoalJSON, sess.Status,
+		)
+		if err != nil {
+			return err
+		}
+		return tx.QueryRow(
+			`SELECT id, exam_id, user_id, started_at, deadline_at, urutan_soal_json, status, skor
+			 FROM exam_sessions WHERE exam_id = ? AND user_id = ?`,
+			sess.ExamID, sess.UserID,
+		).Scan(&out.ID, &out.ExamID, &out.UserID, &out.StartedAt, &out.DeadlineAt, &out.UrutanSoalJSON, &out.Status, &out.Skor)
+	})
 	if err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return &out, nil
+}
+
+type AnswerInput struct {
+	QuestionID int64  `json:"question_id"`
+	Jawaban    string `json:"jawaban"`
+}
+
+// UpsertAnswers validates session ownership, status, and deadline (+ toleranceSec),
+// then upserts all answers inside the single writer batch transaction.
+func (s *Store) UpsertAnswers(ctx context.Context, sessionID, userID int64, items []AnswerInput, nowUnix, toleranceSec int64) (saved int, remaining int64, err error) {
+	err = s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		var ownerID, deadlineAt int64
+		var status string
+		qErr := tx.QueryRow(
+			`SELECT user_id, deadline_at, status FROM exam_sessions WHERE id = ?`, sessionID,
+		).Scan(&ownerID, &deadlineAt, &status)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return OpError{Err: ErrNotFound}
+		}
+		if qErr != nil {
+			return qErr
+		}
+		if ownerID != userID {
+			return OpError{Err: ErrForbidden}
+		}
+		if status != "berjalan" || nowUnix > deadlineAt+toleranceSec {
+			return OpError{Err: ErrSessionClosed}
+		}
+
+		for _, item := range items {
+			if _, execErr := tx.Exec(
+				`INSERT INTO answers (session_id, question_id, jawaban, updated_at)
+				 VALUES (?, ?, ?, ?)
+				 ON CONFLICT(session_id, question_id) DO UPDATE SET
+				     jawaban = excluded.jawaban,
+				     updated_at = excluded.updated_at`,
+				sessionID, item.QuestionID, item.Jawaban, nowUnix,
+			); execErr != nil {
+				return execErr
+			}
+			saved++
+		}
+
+		remaining = deadlineAt - nowUnix
+		if remaining < 0 {
+			remaining = 0
+		}
+		return nil
+	})
+	return saved, remaining, err
+}
+
+// SubmitSession idempotently grades multiple-choice answers and marks the session as 'selesai'.
+// If checkOwner is true, verifies the session belongs to userID.
+func (s *Store) SubmitSession(ctx context.Context, sessionID, userID int64, checkOwner bool) (skor float64, status string, err error) {
+	err = s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		var ownerID, examID int64
+		var curStatus string
+		var curSkor sql.NullFloat64
+		qErr := tx.QueryRow(
+			`SELECT user_id, exam_id, status, skor FROM exam_sessions WHERE id = ?`, sessionID,
+		).Scan(&ownerID, &examID, &curStatus, &curSkor)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return OpError{Err: ErrNotFound}
+		}
+		if qErr != nil {
+			return qErr
+		}
+		if checkOwner && ownerID != userID {
+			return OpError{Err: ErrForbidden}
+		}
+		if curStatus == "selesai" {
+			status = curStatus
+			if curSkor.Valid {
+				skor = curSkor.Float64
+			}
+			return nil
+		}
+
+		var total float64
+		scoreErr := tx.QueryRow(
+			`SELECT COALESCE(SUM(q.poin), 0)
+			 FROM answers a
+			 JOIN questions q ON q.id = a.question_id
+			 WHERE a.session_id = ?
+			   AND q.exam_id = ?
+			   AND q.tipe = 'pg'
+			   AND UPPER(TRIM(a.jawaban)) = UPPER(TRIM(q.kunci))`,
+			sessionID, examID,
+		).Scan(&total)
+		if scoreErr != nil {
+			return scoreErr
+		}
+
+		if _, updErr := tx.Exec(
+			`UPDATE exam_sessions SET status = 'selesai', skor = ? WHERE id = ?`,
+			total, sessionID,
+		); updErr != nil {
+			return updErr
+		}
+		skor = total
+		status = "selesai"
+		return nil
+	})
+	return skor, status, err
 }

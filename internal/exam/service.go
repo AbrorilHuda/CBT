@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"cat-aida/internal/store"
 )
+
+const DeadlineToleranceSeconds int64 = 5
 
 var (
 	ErrExamNotFound    = errors.New("exam not found")
@@ -167,4 +170,139 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 		Questions:        orderedQuestions,
 		Answers:          savedDTO,
 	}, nil
+}
+
+type SaveAnswersResponse struct {
+	Saved            int   `json:"saved"`
+	RemainingSeconds int64 `json:"remaining_seconds"`
+}
+
+func (s *Service) SaveAnswers(ctx context.Context, sessionID, userID int64, items []store.AnswerInput) (*SaveAnswersResponse, error) {
+	saved, remaining, err := s.store.UpsertAnswers(ctx, sessionID, userID, items, s.now().Unix(), DeadlineToleranceSeconds)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			return nil, ErrSessionNotFound
+		case errors.Is(err, store.ErrForbidden):
+			return nil, ErrForbidden
+		case errors.Is(err, store.ErrSessionClosed):
+			return nil, ErrSessionClosed
+		default:
+			return nil, err
+		}
+	}
+	return &SaveAnswersResponse{
+		Saved:            saved,
+		RemainingSeconds: remaining,
+	}, nil
+}
+
+type HeartbeatResponse struct {
+	RemainingSeconds int64  `json:"remaining_seconds"`
+	Status           string `json:"status"`
+	ServerTime       int64  `json:"server_time"`
+}
+
+func (s *Service) Heartbeat(ctx context.Context, sessionID, userID int64, tokenHash string) (*HeartbeatResponse, error) {
+	sess, err := s.store.GetExamSessionByID(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrSessionNotFound
+		}
+		return nil, err
+	}
+	if sess.UserID != userID {
+		return nil, ErrForbidden
+	}
+
+	nowUnix := s.now().Unix()
+	if err := s.store.UpdateLastSeen(ctx, tokenHash, nowUnix); err != nil {
+		return nil, err
+	}
+
+	remaining := sess.DeadlineAt - nowUnix
+	if remaining < 0 || sess.Status == "selesai" {
+		remaining = 0
+	}
+	return &HeartbeatResponse{
+		RemainingSeconds: remaining,
+		Status:           sess.Status,
+		ServerTime:       nowUnix,
+	}, nil
+}
+
+type SubmitResponse struct {
+	SessionID int64   `json:"session_id"`
+	Status    string  `json:"status"`
+	Skor      float64 `json:"skor"`
+}
+
+func (s *Service) SubmitExam(ctx context.Context, sessionID, userID int64) (*SubmitResponse, error) {
+	skor, status, err := s.store.SubmitSession(ctx, sessionID, userID, true)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			return nil, ErrSessionNotFound
+		case errors.Is(err, store.ErrForbidden):
+			return nil, ErrForbidden
+		default:
+			return nil, err
+		}
+	}
+	return &SubmitResponse{
+		SessionID: sessionID,
+		Status:    status,
+		Skor:      skor,
+	}, nil
+}
+
+// AutoSubmitExpired finds all running sessions whose deadline (+ tolerance) has passed
+// and submits them via the single batch writer.
+func (s *Service) AutoSubmitExpired(ctx context.Context) (int, error) {
+	cutoff := s.now().Unix() - DeadlineToleranceSeconds
+	ids, err := s.store.ListExpiredRunningSessions(ctx, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	submitted := 0
+	for _, id := range ids {
+		if _, _, err := s.store.SubmitSession(ctx, id, 0, false); err != nil {
+			if errors.Is(err, store.ErrWriterClosed) {
+				return submitted, err
+			}
+			continue
+		}
+		submitted++
+	}
+	return submitted, nil
+}
+
+// StartAutoSubmitLoop periodically submits expired sessions until ctx is canceled.
+func (s *Service) StartAutoSubmitLoop(ctx context.Context, interval time.Duration, logger *slog.Logger) {
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			n, err := s.AutoSubmitExpired(ctx)
+			if err != nil {
+				if ctx.Err() == nil {
+					logger.Error("auto-submit scan failed", "err", err)
+				}
+				continue
+			}
+			if n > 0 {
+				logger.Info("auto-submitted expired sessions", "count", n)
+			}
+		}
+	}
 }

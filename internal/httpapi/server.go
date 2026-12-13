@@ -55,6 +55,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("POST /api/login", s.handleLogin)
 	s.mux.Handle("POST /api/exams/{id}/start", s.requireStudent(http.HandlerFunc(s.handleStartExam)))
+	s.mux.Handle("PUT /api/sessions/{id}/answers", s.requireStudent(http.HandlerFunc(s.handleSaveAnswers)))
+	s.mux.Handle("POST /api/sessions/{id}/heartbeat", s.requireStudent(http.HandlerFunc(s.handleHeartbeat)))
+	s.mux.Handle("POST /api/sessions/{id}/submit", s.requireStudent(http.HandlerFunc(s.handleSubmitExam)))
 
 	if s.mediaDir != "" {
 		fs := http.StripPrefix("/media/", http.FileServer(http.Dir(s.mediaDir)))
@@ -143,6 +146,95 @@ func (s *Server) handleStartExam(w http.ResponseWriter, r *http.Request) {
 		}
 		s.logger.Error("start exam failed", "exam_id", examID, "user_id", user.ID, "err", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+type saveAnswersRequest struct {
+	Answers []store.AnswerInput `json:"answers"`
+}
+
+func (s *Server) handleSaveAnswers(w http.ResponseWriter, r *http.Request) {
+	user := userFromContext(r.Context())
+	sessionID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || sessionID <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+
+	var req saveAnswersRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	if len(req.Answers) == 0 {
+		writeError(w, http.StatusBadRequest, "answers must not be empty")
+		return
+	}
+
+	res, err := s.examSvc.SaveAnswers(r.Context(), sessionID, user.ID, req.Answers)
+	if err != nil {
+		switch {
+		case errors.Is(err, exam.ErrSessionNotFound):
+			writeError(w, http.StatusNotFound, "session not found")
+		case errors.Is(err, exam.ErrForbidden):
+			writeError(w, http.StatusForbidden, "forbidden")
+		case errors.Is(err, exam.ErrSessionClosed):
+			writeError(w, http.StatusConflict, "session finished or deadline passed")
+		default:
+			s.logger.Error("save answers failed", "session_id", sessionID, "user_id", user.ID, "err", err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
+	user := userFromContext(r.Context())
+	tokenHash := tokenHashFromContext(r.Context())
+	sessionID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || sessionID <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+
+	res, err := s.examSvc.Heartbeat(r.Context(), sessionID, user.ID, tokenHash)
+	if err != nil {
+		switch {
+		case errors.Is(err, exam.ErrSessionNotFound):
+			writeError(w, http.StatusNotFound, "session not found")
+		case errors.Is(err, exam.ErrForbidden):
+			writeError(w, http.StatusForbidden, "forbidden")
+		default:
+			s.logger.Error("heartbeat failed", "session_id", sessionID, "user_id", user.ID, "err", err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSubmitExam(w http.ResponseWriter, r *http.Request) {
+	user := userFromContext(r.Context())
+	sessionID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || sessionID <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+
+	res, err := s.examSvc.SubmitExam(r.Context(), sessionID, user.ID)
+	if err != nil {
+		switch {
+		case errors.Is(err, exam.ErrSessionNotFound):
+			writeError(w, http.StatusNotFound, "session not found")
+		case errors.Is(err, exam.ErrForbidden):
+			writeError(w, http.StatusForbidden, "forbidden")
+		default:
+			s.logger.Error("submit exam failed", "session_id", sessionID, "user_id", user.ID, "err", err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

@@ -142,8 +142,10 @@ func main() {
 	slog.SetDefault(logger)
 
 	st, err := store.Open(store.Config{
-		DBPath:   cfg.DBPath,
-		SyncMode: cfg.SyncMode,
+		DBPath:        cfg.DBPath,
+		SyncMode:      cfg.SyncMode,
+		BatchSize:     cfg.BatchSize,
+		BatchInterval: batchInterval,
 	})
 	if err != nil {
 		logger.Error("failed to open store", "err", err)
@@ -158,6 +160,13 @@ func main() {
 	authSvc := auth.NewService(st)
 	examSvc := exam.NewService(st)
 	api := httpapi.NewServer(st, authSvc, examSvc, cfg.MediaDir, logger)
+
+	autoCtx, autoCancel := context.WithCancel(context.Background())
+	autoDone := make(chan struct{})
+	go func() {
+		defer close(autoDone)
+		examSvc.StartAutoSubmitLoop(autoCtx, 5*time.Second, logger)
+	}()
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
@@ -194,5 +203,8 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		logger.Error("http shutdown error", "err", err)
 	}
-	logger.Info("server stopped cleanly")
+	autoCancel()
+	<-autoDone
+	logger.Info("flushing batch writer and closing database")
+	// defer st.Close() flushes remaining queued writes before exiting.
 }
