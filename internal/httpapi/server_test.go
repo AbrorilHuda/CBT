@@ -949,3 +949,131 @@ func TestReadyIdempotentWaitingTimeoutAndExamWindow(t *testing.T) {
 		t.Fatalf("expected 403 exam_not_open outside window, got %d %s", recClosed.Code, recClosed.Body.String())
 	}
 }
+
+func TestMixedQuestionTypesEssayAndNoKunciLeak(t *testing.T) {
+	env := setupTestEnv(t)
+	env.examSvc.SetMaxEssayLen(50)
+
+	// Add 2 essay questions with secret rubrics to exam 1
+	db := env.st.WriteDB()
+	resE1, err := db.Exec(`INSERT INTO questions (exam_id, tipe, isi, opsi_json, kunci, poin, media) VALUES (1, 'esai', 'Jelaskan fotosintesis', '[]', 'KUNCI_RAHASIA_ESAI_1', 25, '')`)
+	if err != nil {
+		t.Fatalf("insert essay 1: %v", err)
+	}
+	e1ID, _ := resE1.LastInsertId()
+	resE2, err := db.Exec(`INSERT INTO questions (exam_id, tipe, isi, opsi_json, kunci, poin, media) VALUES (1, 'esai', 'Sebutkan 3 contoh energi', '[]', 'KUNCI_RAHASIA_ESAI_2', 25, '')`)
+	if err != nil {
+		t.Fatalf("insert essay 2: %v", err)
+	}
+	e2ID, _ := resE2.LastInsertId()
+
+	cookie := env.loginStudent(t, "NIS0001", env.token)
+
+	// 1. Start returns mixed PG + essay questions; NO `kunci` or secret rubric may appear anywhere
+	recStart := httptest.NewRecorder()
+	reqStart := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqStart.AddCookie(cookie)
+	env.handler.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("start failed: %d %s", recStart.Code, recStart.Body.String())
+	}
+	rawStart := recStart.Body.String()
+	if strings.Contains(strings.ToLower(rawStart), "kunci") || strings.Contains(rawStart, "KUNCI_RAHASIA_ESAI") {
+		t.Fatalf("SECURITY VIOLATION: start leaked essay/pg kunci: %s", rawStart)
+	}
+
+	var startOut exam.StartResponse
+	_ = json.Unmarshal([]byte(rawStart), &startOut)
+	pgSeen, essaySeen := 0, 0
+	for _, q := range startOut.Questions {
+		switch q.Tipe {
+		case store.QuestionTypePG:
+			pgSeen++
+			if len(q.Opsi) == 0 {
+				t.Fatalf("expected options for pilihan_ganda question %d", q.ID)
+			}
+		case store.QuestionTypeEsai:
+			essaySeen++
+			if len(q.Opsi) != 0 {
+				t.Fatalf("expected no options for esai question %d, got %s", q.ID, string(q.Opsi))
+			}
+			if q.MaxLength != 50 {
+				t.Fatalf("expected max_length=50 for esai, got %d", q.MaxLength)
+			}
+		}
+	}
+	if pgSeen != 10 || essaySeen != 2 {
+		t.Fatalf("expected 10 PG + 2 essay, got %d PG + %d essay", pgSeen, essaySeen)
+	}
+
+	// Ready session
+	recReady := httptest.NewRecorder()
+	reqReady := httptest.NewRequest(http.MethodPost, "/api/sessions/1/ready", nil)
+	reqReady.AddCookie(cookie)
+	env.handler.ServeHTTP(recReady, reqReady)
+	if recReady.Code != http.StatusOK {
+		t.Fatalf("ready failed: %d", recReady.Code)
+	}
+
+	// 2. Essay exceeding max_length (51 runes) is rejected with 400 answer_too_long
+	tooLong, _ := json.Marshal(map[string]any{
+		"answers": []store.AnswerInput{{QuestionID: e1ID, Jawaban: strings.Repeat("a", 51)}},
+	})
+	recLong := httptest.NewRecorder()
+	reqLong := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", bytes.NewReader(tooLong))
+	reqLong.AddCookie(cookie)
+	env.handler.ServeHTTP(recLong, reqLong)
+	if recLong.Code != http.StatusBadRequest || !strings.Contains(recLong.Body.String(), `"answer_too_long"`) {
+		t.Fatalf("expected 400 answer_too_long, got %d %s", recLong.Code, recLong.Body.String())
+	}
+
+	// 3. Save 3 correct PG (3*10=30), 1 wrong PG, and 2 valid essay answers
+	saveBody, _ := json.Marshal(map[string]any{
+		"answers": []store.AnswerInput{
+			{QuestionID: 1, Jawaban: "A"},
+			{QuestionID: 2, Jawaban: "A"},
+			{QuestionID: 3, Jawaban: "A"},
+			{QuestionID: 4, Jawaban: "B"},
+			{QuestionID: e1ID, Jawaban: "Proses tumbuhan membuat makanan"},
+			{QuestionID: e2ID, Jawaban: "Air, angin, surya"},
+		},
+	})
+	recSave := httptest.NewRecorder()
+	reqSave := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", bytes.NewReader(saveBody))
+	reqSave.AddCookie(cookie)
+	env.handler.ServeHTTP(recSave, reqSave)
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("save mixed answers failed: %d %s", recSave.Code, recSave.Body.String())
+	}
+
+	// 4. Submit mixed exam -> status=menunggu_koreksi, provisional skor=30, idempotent
+	for attempt := 1; attempt <= 2; attempt++ {
+		recSub := httptest.NewRecorder()
+		reqSub := httptest.NewRequest(http.MethodPost, "/api/sessions/1/submit", nil)
+		reqSub.AddCookie(cookie)
+		env.handler.ServeHTTP(recSub, reqSub)
+		if recSub.Code != http.StatusOK {
+			t.Fatalf("submit %d failed: %d %s", attempt, recSub.Code, recSub.Body.String())
+		}
+		var sub exam.SubmitResponse
+		_ = json.Unmarshal(recSub.Body.Bytes(), &sub)
+		if sub.Status != store.StatusMenungguKoreksi || sub.Skor != 30 || !sub.NeedsManualGrading {
+			t.Fatalf("submit %d unexpected: %+v", attempt, sub)
+		}
+	}
+
+	// Verify essay answers are flagged koreksi_status='menunggu' in DB
+	saved, err := env.st.ListAnswersBySession(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("list answers: %v", err)
+	}
+	essayWaiting := 0
+	for _, a := range saved {
+		if (a.QuestionID == e1ID || a.QuestionID == e2ID) && a.KoreksiStatus == store.KoreksiStatusMenunggu {
+			essayWaiting++
+		}
+	}
+	if essayWaiting != 2 {
+		t.Fatalf("expected 2 essay answers marked menunggu, got %d", essayWaiting)
+	}
+}

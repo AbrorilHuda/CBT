@@ -14,6 +14,7 @@ import (
 const (
 	DeadlineToleranceSeconds int64 = 5
 	DefaultWaitingTimeout          = 30 * time.Minute
+	DefaultMaxEssayLength          = 5000
 )
 
 var (
@@ -23,34 +24,49 @@ var (
 	ErrSessionClosed   = errors.New("session already finished or deadline passed")
 	ErrSessionNotReady = errors.New("session not ready: call /ready first")
 	ErrExamNotOpen     = errors.New("exam is outside its allowed time window")
+	ErrAnswerTooLong   = errors.New("answer exceeds maximum allowed length")
 )
 
 // StudentQuestion is the student-facing projection of a question.
 // It intentionally omits the `kunci` (answer key) field so it can never leak.
 type StudentQuestion struct {
-	ID      int64           `json:"id"`
-	Tipe    string          `json:"tipe"`
-	Isi     string          `json:"isi"`
-	Opsi    json.RawMessage `json:"opsi"`
-	Poin    float64         `json:"poin"`
-	GroupID *string         `json:"group_id,omitempty"`
-	Media   string          `json:"media,omitempty"`
+	ID        int64           `json:"id"`
+	Tipe      string          `json:"tipe"`
+	Isi       string          `json:"isi"`
+	Opsi      json.RawMessage `json:"opsi,omitempty"`
+	Poin      float64         `json:"poin"`
+	GroupID   *string         `json:"group_id,omitempty"`
+	Media     string          `json:"media,omitempty"`
+	MaxLength int             `json:"max_length,omitempty"`
 }
 
-func toStudentQuestion(q store.Question) StudentQuestion {
+func toStudentQuestion(q store.Question, maxEssayLen int) StudentQuestion {
 	var gid *string
 	if q.GroupID.Valid && q.GroupID.String != "" {
 		v := q.GroupID.String
 		gid = &v
 	}
+	tipe := q.Tipe
+	if tipe == "pg" || tipe == "" {
+		tipe = store.QuestionTypePG
+	}
+	var opsi json.RawMessage
+	if tipe != store.QuestionTypeEsai && q.OpsiJSON != "" && q.OpsiJSON != "[]" && q.OpsiJSON != "null" {
+		opsi = json.RawMessage(q.OpsiJSON)
+	}
+	maxLen := 0
+	if tipe == store.QuestionTypeEsai {
+		maxLen = maxEssayLen
+	}
 	return StudentQuestion{
-		ID:      q.ID,
-		Tipe:    q.Tipe,
-		Isi:     q.Isi,
-		Opsi:    json.RawMessage(q.OpsiJSON),
-		Poin:    q.Poin,
-		GroupID: gid,
-		Media:   q.Media,
+		ID:        q.ID,
+		Tipe:      tipe,
+		Isi:       q.Isi,
+		Opsi:      opsi,
+		Poin:      q.Poin,
+		GroupID:   gid,
+		Media:     q.Media,
+		MaxLength: maxLen,
 	}
 }
 
@@ -79,6 +95,7 @@ type Service struct {
 	store          *store.Store
 	now            func() time.Time
 	waitingTimeout time.Duration
+	maxEssayLen    int
 }
 
 func NewService(st *store.Store) *Service {
@@ -86,6 +103,7 @@ func NewService(st *store.Store) *Service {
 		store:          st,
 		now:            time.Now,
 		waitingTimeout: DefaultWaitingTimeout,
+		maxEssayLen:    DefaultMaxEssayLength,
 	}
 }
 
@@ -98,6 +116,13 @@ func (s *Service) SetNowFunc(fn func() time.Time) {
 func (s *Service) SetWaitingTimeout(d time.Duration) {
 	if d > 0 {
 		s.waitingTimeout = d
+	}
+}
+
+// SetMaxEssayLen configures the maximum character (rune) length for essay/text answers.
+func (s *Service) SetMaxEssayLen(n int) {
+	if n > 0 {
+		s.maxEssayLen = n
 	}
 }
 
@@ -185,7 +210,7 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 	orderedQuestions := make([]StudentQuestion, 0, len(order))
 	for _, qid := range order {
 		if q, ok := qMap[qid]; ok {
-			orderedQuestions = append(orderedQuestions, toStudentQuestion(q))
+			orderedQuestions = append(orderedQuestions, toStudentQuestion(q, s.maxEssayLen))
 		}
 	}
 
@@ -257,6 +282,8 @@ func mapStoreErr(err error) error {
 		return ErrSessionNotReady
 	case errors.Is(err, store.ErrExamNotOpen):
 		return ErrExamNotOpen
+	case errors.Is(err, store.ErrAnswerTooLong):
+		return ErrAnswerTooLong
 	}
 	return err
 }
@@ -298,7 +325,7 @@ func (s *Service) GetGladiPack(ctx context.Context, examID int64) (*GladiPackRes
 	}
 	out := make([]StudentQuestion, 0, len(questions))
 	for _, q := range questions {
-		out = append(out, toStudentQuestion(q))
+		out = append(out, toStudentQuestion(q, s.maxEssayLen))
 	}
 	return &GladiPackResponse{
 		ExamID:      ex.ID,
@@ -324,7 +351,7 @@ type SaveAnswersResponse struct {
 }
 
 func (s *Service) SaveAnswers(ctx context.Context, sessionID, userID int64, items []store.AnswerInput) (*SaveAnswersResponse, error) {
-	saved, remaining, err := s.store.UpsertAnswers(ctx, sessionID, userID, items, s.now().Unix(), DeadlineToleranceSeconds)
+	saved, remaining, err := s.store.UpsertAnswers(ctx, sessionID, userID, items, s.now().Unix(), DeadlineToleranceSeconds, s.maxEssayLen)
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
@@ -367,9 +394,11 @@ func (s *Service) Heartbeat(ctx context.Context, sessionID, userID int64, tokenH
 }
 
 type SubmitResponse struct {
-	SessionID int64   `json:"session_id"`
-	Status    string  `json:"status"`
-	Skor      float64 `json:"skor"`
+	SessionID          int64   `json:"session_id"`
+	Status             string  `json:"status"`
+	Skor               float64 `json:"skor"`
+	NeedsManualGrading bool    `json:"needs_manual_grading"`
+	RemainingSeconds   int64   `json:"remaining_seconds"`
 }
 
 func (s *Service) SubmitExam(ctx context.Context, sessionID, userID int64) (*SubmitResponse, error) {
@@ -377,7 +406,13 @@ func (s *Service) SubmitExam(ctx context.Context, sessionID, userID int64) (*Sub
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
-	return &SubmitResponse{SessionID: sessionID, Status: status, Skor: skor}, nil
+	return &SubmitResponse{
+		SessionID:          sessionID,
+		Status:             status,
+		Skor:               skor,
+		NeedsManualGrading: status == store.StatusMenungguKoreksi,
+		RemainingSeconds:   0,
+	}, nil
 }
 
 // AutoSubmitExpired finds all RUNNING sessions (timer started) whose deadline (+ tolerance) has passed

@@ -22,16 +22,30 @@ type Exam struct {
 	SettingsJSON string `json:"settings_json"`
 }
 
+// Question types. Only pilihan_ganda and esai are active now; the others are reserved so
+// future iterations can add them without breaking the client DTO contract.
+const (
+	QuestionTypePG           = "pilihan_ganda"
+	QuestionTypeEsai         = "esai"
+	QuestionTypeBenarSalah   = "benar_salah"
+	QuestionTypePGKompleks   = "pilihan_ganda_kompleks"
+	QuestionTypeIsianSingkat = "isian_singkat"
+	KoreksiStatusOtomatis    = "otomatis"
+	KoreksiStatusMenunggu    = "menunggu"
+	KoreksiStatusSelesai     = "selesai"
+)
+
 type Question struct {
-	ID       int64          `json:"id"`
-	ExamID   int64          `json:"exam_id"`
-	Tipe     string         `json:"tipe"`
-	Isi      string         `json:"isi"`
-	OpsiJSON string         `json:"opsi_json"`
-	Kunci    string         `json:"-"` // Never serialize to JSON
-	Poin     float64        `json:"poin"`
-	GroupID  sql.NullString `json:"group_id"`
-	Media    string         `json:"media"`
+	ID           int64          `json:"id"`
+	ExamID       int64          `json:"exam_id"`
+	Tipe         string         `json:"tipe"`
+	Isi          string         `json:"isi"`
+	OpsiJSON     string         `json:"opsi_json"`
+	Kunci        string         `json:"-"` // Never serialize to JSON
+	Poin         float64        `json:"poin"`
+	GroupID      sql.NullString `json:"group_id"`
+	Media        string         `json:"media"`
+	MetadataJSON string         `json:"metadata_json"`
 }
 
 // Session statuses. 'menunggu_siap': paket diterima tetapi timer belum jalan (deadline NULL).
@@ -55,10 +69,13 @@ type ExamSession struct {
 }
 
 type Answer struct {
-	SessionID  int64  `json:"session_id"`
-	QuestionID int64  `json:"question_id"`
-	Jawaban    string `json:"jawaban"`
-	UpdatedAt  int64  `json:"updated_at"`
+	SessionID      int64           `json:"session_id"`
+	QuestionID     int64           `json:"question_id"`
+	Jawaban        string          `json:"jawaban"`
+	UpdatedAt      int64           `json:"updated_at"`
+	NilaiManual    sql.NullFloat64 `json:"nilai_manual,omitempty"`
+	CatatanKoreksi string          `json:"catatan_koreksi,omitempty"`
+	KoreksiStatus  string          `json:"koreksi_status,omitempty"`
 }
 
 type AuthSession struct {

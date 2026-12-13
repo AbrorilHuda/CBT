@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"cat-aida/internal/metrics"
 	"cat-aida/migrations"
@@ -27,6 +28,7 @@ var (
 	ErrNeedsRelease    = errors.New("needs_release")
 	ErrSessionNotReady = errors.New("session not ready: call /ready first")
 	ErrExamNotOpen     = errors.New("exam is outside its allowed time window")
+	ErrAnswerTooLong   = errors.New("answer exceeds maximum allowed length")
 )
 
 type Config struct {
@@ -341,7 +343,7 @@ func (s *Store) GetExamByID(ctx context.Context, id int64) (*Exam, error) {
 
 func (s *Store) ListQuestionsByExam(ctx context.Context, examID int64) ([]Question, error) {
 	rows, err := s.readDB.QueryContext(ctx,
-		`SELECT id, exam_id, tipe, isi, opsi_json, kunci, poin, group_id, media
+		`SELECT id, exam_id, tipe, isi, opsi_json, kunci, poin, group_id, media, metadata_json
 		 FROM questions WHERE exam_id = ? ORDER BY id ASC`, examID,
 	)
 	if err != nil {
@@ -352,7 +354,7 @@ func (s *Store) ListQuestionsByExam(ctx context.Context, examID int64) ([]Questi
 	var questions []Question
 	for rows.Next() {
 		var q Question
-		if err := rows.Scan(&q.ID, &q.ExamID, &q.Tipe, &q.Isi, &q.OpsiJSON, &q.Kunci, &q.Poin, &q.GroupID, &q.Media); err != nil {
+		if err := rows.Scan(&q.ID, &q.ExamID, &q.Tipe, &q.Isi, &q.OpsiJSON, &q.Kunci, &q.Poin, &q.GroupID, &q.Media, &q.MetadataJSON); err != nil {
 			return nil, err
 		}
 		questions = append(questions, q)
@@ -402,10 +404,13 @@ func (s *Store) SetSetting(ctx context.Context, key, value string) error {
 	})
 }
 
-// EnsureHMACSecret returns override if non-empty, otherwise reads/generates a persistent
-// 32-byte random hex secret stored in app_settings.
+// EnsureHMACSecret returns override if non-empty (and persists it to app_settings so seed/server
+// always stay in sync — fixes audit B3), otherwise reads/generates a 32-byte random hex secret.
 func (s *Store) EnsureHMACSecret(ctx context.Context, override string) (string, error) {
 	if sVal := strings.TrimSpace(override); sVal != "" {
+		if err := s.SetSetting(ctx, "hmac_secret", sVal); err != nil {
+			return "", err
+		}
 		return sVal, nil
 	}
 	if existing, err := s.GetSetting(ctx, "hmac_secret"); err == nil && existing != "" {
@@ -458,7 +463,8 @@ func (s *Store) GetExamSessionByID(ctx context.Context, sessionID int64) (*ExamS
 
 func (s *Store) ListAnswersBySession(ctx context.Context, sessionID int64) ([]Answer, error) {
 	rows, err := s.readDB.QueryContext(ctx,
-		`SELECT session_id, question_id, jawaban, updated_at FROM answers WHERE session_id = ? ORDER BY question_id ASC`, sessionID,
+		`SELECT session_id, question_id, jawaban, updated_at, nilai_manual, catatan_koreksi, koreksi_status
+		 FROM answers WHERE session_id = ? ORDER BY question_id ASC`, sessionID,
 	)
 	if err != nil {
 		return nil, err
@@ -468,7 +474,7 @@ func (s *Store) ListAnswersBySession(ctx context.Context, sessionID int64) ([]An
 	var answers []Answer
 	for rows.Next() {
 		var a Answer
-		if err := rows.Scan(&a.SessionID, &a.QuestionID, &a.Jawaban, &a.UpdatedAt); err != nil {
+		if err := rows.Scan(&a.SessionID, &a.QuestionID, &a.Jawaban, &a.UpdatedAt, &a.NilaiManual, &a.CatatanKoreksi, &a.KoreksiStatus); err != nil {
 			return nil, err
 		}
 		answers = append(answers, a)
@@ -737,9 +743,16 @@ type AnswerInput struct {
 	Jawaban    string `json:"jawaban"`
 }
 
-// UpsertAnswers validates session ownership, status, and deadline (+ toleranceSec),
+// UpsertAnswers validates session ownership, status, deadline (+ toleranceSec), and maxAnswerLen,
 // then upserts all answers inside the single writer batch transaction.
-func (s *Store) UpsertAnswers(ctx context.Context, sessionID, userID int64, items []AnswerInput, nowUnix, toleranceSec int64) (saved int, remaining int64, err error) {
+func (s *Store) UpsertAnswers(ctx context.Context, sessionID, userID int64, items []AnswerInput, nowUnix, toleranceSec int64, maxAnswerLen int) (saved int, remaining int64, err error) {
+	if maxAnswerLen > 0 {
+		for _, item := range items {
+			if utf8.RuneCountInString(item.Jawaban) > maxAnswerLen {
+				return 0, 0, ErrAnswerTooLong
+			}
+		}
+	}
 	err = s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
 		var ownerID int64
 		var deadline sql.NullInt64
@@ -809,7 +822,7 @@ func (s *Store) SubmitSession(ctx context.Context, sessionID, userID int64, chec
 		if curStatus == StatusMenungguSiap {
 			return OpError{Err: ErrSessionNotReady}
 		}
-		if curStatus == StatusSelesai {
+		if curStatus == StatusSelesai || curStatus == StatusMenungguKoreksi {
 			status = curStatus
 			if curSkor.Valid {
 				skor = curSkor.Float64
@@ -817,6 +830,7 @@ func (s *Store) SubmitSession(ctx context.Context, sessionID, userID int64, chec
 			return nil
 		}
 
+		// Auto-grade only auto-gradable question types (pilihan_ganda / legacy pg).
 		var total float64
 		scoreErr := tx.QueryRow(
 			`SELECT COALESCE(SUM(q.poin), 0)
@@ -824,7 +838,7 @@ func (s *Store) SubmitSession(ctx context.Context, sessionID, userID int64, chec
 			 JOIN questions q ON q.id = a.question_id
 			 WHERE a.session_id = ?
 			   AND q.exam_id = ?
-			   AND q.tipe = 'pg'
+			   AND q.tipe IN ('pilihan_ganda', 'pg')
 			   AND UPPER(TRIM(a.jawaban)) = UPPER(TRIM(q.kunci))`,
 			sessionID, examID,
 		).Scan(&total)
@@ -832,14 +846,33 @@ func (s *Store) SubmitSession(ctx context.Context, sessionID, userID int64, chec
 			return scoreErr
 		}
 
+		var essayCount int
+		if err := tx.QueryRow(
+			`SELECT COUNT(*) FROM questions WHERE exam_id = ? AND tipe = 'esai'`, examID,
+		).Scan(&essayCount); err != nil {
+			return err
+		}
+
+		nextStatus := StatusSelesai
+		if essayCount > 0 {
+			nextStatus = StatusMenungguKoreksi
+			if _, err := tx.Exec(
+				`UPDATE answers SET koreksi_status = 'menunggu'
+				 WHERE session_id = ? AND question_id IN (SELECT id FROM questions WHERE exam_id = ? AND tipe = 'esai')`,
+				sessionID, examID,
+			); err != nil {
+				return err
+			}
+		}
+
 		if _, updErr := tx.Exec(
-			`UPDATE exam_sessions SET status = 'selesai', skor = ? WHERE id = ?`,
-			total, sessionID,
+			`UPDATE exam_sessions SET status = ?, skor = ? WHERE id = ?`,
+			nextStatus, total, sessionID,
 		); updErr != nil {
 			return updErr
 		}
 		skor = total
-		status = "selesai"
+		status = nextStatus
 		return nil
 	})
 	return skor, status, err

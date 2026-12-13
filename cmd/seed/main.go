@@ -27,7 +27,8 @@ func main() {
 	mediaDir := flag.String("media", "media", "output directory for dummy .webp media files")
 	csvPath := flag.String("csv", "kartu_ujian.csv", "output CSV file for student login cards (nis,nama,pin)")
 	numStudents := flag.Int("students", 1000, "number of students to seed")
-	numQuestions := flag.Int("questions", 40, "number of multiple-choice questions")
+	numQuestions := flag.Int("questions", 40, "total number of questions (mixed pilihan_ganda + esai)")
+	numEssays := flag.Int("essays", 4, "number of essay questions included in total questions (default 4)")
 	durasi := flag.Int("duration", 90, "exam duration in minutes")
 	tokenFlag := flag.String("token", "", "optional exam token (default: random 6-char)")
 	hmacSecretFlag := flag.String("hmac-secret", "", "optional HMAC secret (default: auto-generated and stored in DB)")
@@ -233,9 +234,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Seed questions (40 PG A-E), some with group_id and some with dummy .webp media (100-200 KB)
+	// Seed mixed questions: pilihan_ganda (A-E) + esai, some with group_id and dummy .webp media (100-200 KB)
 	qStmt, err := tx.Prepare(
-		`INSERT INTO questions (exam_id, tipe, isi, opsi_json, kunci, poin, group_id, media) VALUES (?, 'pg', ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO questions (exam_id, tipe, isi, opsi_json, kunci, poin, group_id, media, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	)
 	if err != nil {
 		_ = tx.Rollback()
@@ -244,17 +245,25 @@ func main() {
 	}
 
 	keys := []string{"A", "B", "C", "D", "E"}
+	essays := *numEssays
+	if essays < 0 {
+		essays = 0
+	}
+	if essays > *numQuestions {
+		essays = *numQuestions
+	}
+	pgCount := *numQuestions - essays
 	poinPerSoal := 100.0 / float64(*numQuestions)
 	mediaCount := 0
 
 	for i := 1; i <= *numQuestions; i++ {
 		var groupID sql.NullString
 		switch {
-		case i >= 5 && i <= 8:
+		case i >= 5 && i <= 8 && i <= pgCount:
 			groupID = sql.NullString{String: "wacana-1", Valid: true}
-		case i >= 15 && i <= 17:
+		case i >= 15 && i <= 17 && i <= pgCount:
 			groupID = sql.NullString{String: "wacana-2", Valid: true}
-		case i >= 28 && i <= 31:
+		case i >= 28 && i <= 31 && i <= pgCount:
 			groupID = sql.NullString{String: "wacana-3", Valid: true}
 		}
 
@@ -269,6 +278,19 @@ func main() {
 				os.Exit(1)
 			}
 			mediaCount++
+		}
+
+		if i > pgCount {
+			// Soal esai
+			isi := fmt.Sprintf("Soal esai nomor %d: Jelaskan secara ringkas dan jelas konsep utama dari materi pada bab terkait.", i)
+			kunciRubrik := fmt.Sprintf("RUBRIK_RAHASIA_ESAI_%d: harus memuat definisi dan contoh.", i)
+			if _, err := qStmt.Exec(examID, store.QuestionTypeEsai, isi, "[]", kunciRubrik, poinPerSoal, groupID, mediaName, `{}`); err != nil {
+				_ = qStmt.Close()
+				_ = tx.Rollback()
+				fmt.Fprintf(os.Stderr, "insert essay question %d: %v\n", i, err)
+				os.Exit(1)
+			}
+			continue
 		}
 
 		isi := fmt.Sprintf("Pertanyaan nomor %d: Perhatikan informasi berikut dan pilihlah jawaban yang paling tepat.", i)
@@ -286,7 +308,7 @@ func main() {
 		opsiBytes, _ := json.Marshal(opsi)
 		kunci := keys[(i-1)%len(keys)]
 
-		if _, err := qStmt.Exec(examID, isi, string(opsiBytes), kunci, poinPerSoal, groupID, mediaName); err != nil {
+		if _, err := qStmt.Exec(examID, store.QuestionTypePG, isi, string(opsiBytes), kunci, poinPerSoal, groupID, mediaName, `{}`); err != nil {
 			_ = qStmt.Close()
 			_ = tx.Rollback()
 			fmt.Fprintf(os.Stderr, "insert question %d: %v\n", i, err)
@@ -304,7 +326,7 @@ func main() {
 	fmt.Printf("Database     : %s\n", *dbPath)
 	fmt.Printf("Media folder : %s (%d file .webp, 100-200 KB)\n", *mediaDir, mediaCount)
 	fmt.Printf("Kartu ujian  : %s (%d murid: NIS0001 .. NIS%04d)\n", *csvPath, *numStudents, *numStudents)
-	fmt.Printf("Exam ID      : %d (%d soal, durasi %d menit)\n", examID, *numQuestions, *durasi)
+	fmt.Printf("Exam ID      : %d (%d PG + %d esai = %d soal, durasi %d menit)\n", examID, pgCount, essays, *numQuestions, *durasi)
 	fmt.Printf("TOKEN UJIAN  : %s\n", examToken)
 	if *devMode {
 		fmt.Printf("PERINGATAN (-dev): Akun dev dibuat -> admin/admin123, guru1/guru123 (JANGAN pakai di produksi!)\n")

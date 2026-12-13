@@ -102,6 +102,10 @@ export default function (data) {
   );
   check(submitRes, {
     'submit status 200': (r) => r && r.status === 200,
-    'submit status selesai': (r) => r && r.status === 200 && r.json('status') === 'selesai',
+    'submit status selesai/menunggu_koreksi': (r) => {
+      if (!r || r.status !== 200) return false;
+      const st = r.json('status');
+      return st === 'selesai' || st === 'menunggu_koreksi';
+    },
   });
 }

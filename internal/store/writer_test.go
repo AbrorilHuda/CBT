@@ -83,7 +83,7 @@ func TestBatchWriterIdleLowLatency(t *testing.T) {
 	for q := int64(1); q <= 10; q++ {
 		_, _, err := st.UpsertAnswers(context.Background(), sid, 1, []AnswerInput{
 			{QuestionID: q, Jawaban: "A"},
-		}, now, 5)
+		}, now, 5, 5000)
 		if err != nil {
 			t.Fatalf("upsert q=%d: %v", q, err)
 		}
@@ -133,7 +133,7 @@ func TestBatchWriterConcurrentWrites(t *testing.T) {
 			for q := int64(1); q <= numQuestions; q++ {
 				_, _, err := st.UpsertAnswers(ctx, sessionID, uid, []AnswerInput{
 					{QuestionID: q, Jawaban: "A"},
-				}, now, 5)
+				}, now, 5, 5000)
 				if err != nil {
 					errCh <- err
 					return
@@ -210,7 +210,7 @@ func TestBatchWriterGracefulShutdownFlushesQueue(t *testing.T) {
 			defer wg.Done()
 			_, _, err := st.UpsertAnswers(context.Background(), 1, 1, []AnswerInput{
 				{QuestionID: qid, Jawaban: "B"},
-			}, now, 5)
+			}, now, 5, 5000)
 			if err != nil {
 				errs <- err
 			}

@@ -214,6 +214,7 @@ func main() {
 				SessionID int64 `json:"session_id"`
 				Questions []struct {
 					ID    int64  `json:"id"`
+					Tipe  string `json:"tipe"`
 					Media string `json:"media"`
 				} `json:"questions"`
 			}
@@ -270,6 +271,9 @@ func main() {
 				time.Sleep(time.Duration(waitSec * float64(time.Second)))
 
 				jaw := choices[rng.Intn(len(choices))]
+				if q.Tipe == "esai" {
+					jaw = fmt.Sprintf("Jawaban esai uji untuk soal %d oleh %s.", q.ID, card.NIS)
+				}
 				ansBody, _ := json.Marshal(map[string]any{
 					"answers": []map[string]any{{"question_id": q.ID, "jawaban": jaw}},
 				})

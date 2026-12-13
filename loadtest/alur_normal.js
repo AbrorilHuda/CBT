@@ -122,7 +122,9 @@ export default function () {
     sleep(randomBetween(thinkMin, thinkMax));
 
     const q = questions[i];
-    const jawaban = CHOICES[Math.floor(Math.random() * CHOICES.length)];
+    const jawaban = q.tipe === 'esai'
+      ? `Jawaban esai uji untuk soal ${q.id}: penjelasan ringkas konsep utama.`
+      : CHOICES[Math.floor(Math.random() * CHOICES.length)];
 
     const ansRes = requestWithRetry(
       'PUT',
@@ -157,6 +159,10 @@ export default function () {
   );
   check(submitRes, {
     'submit status 200': (r) => r && r.status === 200,
-    'submit status selesai': (r) => r && r.status === 200 && r.json('status') === 'selesai',
+    'submit status selesai/menunggu_koreksi': (r) => {
+      if (!r || r.status !== 200) return false;
+      const st = r.json('status');
+      return st === 'selesai' || st === 'menunggu_koreksi';
+    },
   });
 }

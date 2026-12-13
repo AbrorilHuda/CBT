@@ -34,6 +34,7 @@ type Config struct {
 	HMACSecret          string  `json:"hmac_secret"`
 	SessionActiveWindow string  `json:"session_active_window"`
 	WaitingTimeout      string  `json:"waiting_timeout"`
+	MaxEssayLen         int     `json:"max_essay_len"`
 	LoginMaxFail        int     `json:"login_max_fail"`
 	LoginLockout        string  `json:"login_lockout"`
 	GladiEnabled        bool    `json:"gladi"`
@@ -60,6 +61,7 @@ func loadConfig() (parsedConfig, error) {
 		BatchLinger:         "0ms",
 		SessionActiveWindow: "90s",
 		WaitingTimeout:      "30m",
+		MaxEssayLen:         5000,
 		LoginMaxFail:        5,
 		LoginLockout:        "60s",
 		GladiGreenSec:       15,
@@ -78,6 +80,7 @@ func loadConfig() (parsedConfig, error) {
 	hmacSecret := flag.String("hmac-secret", "", "optional HMAC secret for student PIN verification (default: stored in DB)")
 	activeWindow := flag.String("session-active-window", "", "seconds/duration before another device can take over a quiet student session (default 90s)")
 	waitingTimeout := flag.String("waiting-timeout", "", "cancel sessions stuck in menunggu_siap (package never confirmed ready) after this long (default 30m)")
+	maxEssayLen := flag.Int("max-essay-len", 0, "maximum character length for essay answers (default 5000)")
 	loginMaxFail := flag.Int("login-max-fail", -1, "max failed login attempts per NIS/IP before lockout (0 disables, default 5)")
 	loginLockout := flag.String("login-lockout", "", "login rate-limit lockout duration (default 60s)")
 	gladiFlag := flag.Bool("gladi", false, "enable field rehearsal mode (/gladi, /api/gladi/*)")
@@ -132,6 +135,11 @@ func loadConfig() (parsedConfig, error) {
 			cfg.LoginMaxFail = n
 		}
 	}
+	if v := os.Getenv("CAT_MAX_ESSAY_LEN"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.MaxEssayLen = n
+		}
+	}
 	if v := os.Getenv("CAT_LOGIN_LOCKOUT"); v != "" {
 		cfg.LoginLockout = v
 	}
@@ -172,6 +180,9 @@ func loadConfig() (parsedConfig, error) {
 	}
 	if *waitingTimeout != "" {
 		cfg.WaitingTimeout = *waitingTimeout
+	}
+	if *maxEssayLen > 0 {
+		cfg.MaxEssayLen = *maxEssayLen
 	}
 	if *loginMaxFail >= 0 {
 		cfg.LoginMaxFail = *loginMaxFail
@@ -278,6 +289,7 @@ func main() {
 		logger.Error("invalid waiting_timeout", "value", cfg.WaitingTimeout, "err", err)
 		os.Exit(1)
 	}
+	examSvc.SetMaxEssayLen(cfg.MaxEssayLen)
 	api := httpapi.NewServer(st, authSvc, examSvc, httpapi.ServerOptions{
 		MediaDir:       cfg.MediaDir,
 		DebugSecret:    cfg.DebugSecret,

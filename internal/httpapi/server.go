@@ -351,6 +351,8 @@ func (s *Server) writeExamError(w http.ResponseWriter, err error, op string, att
 		writeErrorCode(w, http.StatusConflict, "session_not_ready", "sesi belum dimulai: panggil /ready setelah paket soal siap")
 	case errors.Is(err, exam.ErrExamNotOpen):
 		writeErrorCode(w, http.StatusForbidden, "exam_not_open", "ujian belum dibuka atau sudah ditutup")
+	case errors.Is(err, exam.ErrAnswerTooLong):
+		writeErrorCode(w, http.StatusBadRequest, "answer_too_long", "panjang jawaban melebihi batas maksimum")
 	default:
 		s.logger.Error(op+" failed", append(attrs, "err", err)...)
 		writeError(w, http.StatusInternalServerError, "internal server error")
