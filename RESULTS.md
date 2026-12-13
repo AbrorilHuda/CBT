@@ -108,3 +108,40 @@ Pengujian aktual dilakukan pada laptop Windows 10 Pro (RAM 8 GB, CPU dual-core i
 3. **Temuan bottleneck OS di skala 1000 serentak (Windows 10)**:
    - Error `connectex: target machine actively refused it` pada `login` saat 300–1000 VUS masuk bersamaan dalam satu milidetik (`STAGGER_SEC=0`) atau saat 1000 VUS bersamaan mengunduh ~1.5 GB media lokal di 1 mesin disebabkan oleh batas antrean TCP SYN bawaan Windows 10 (`SOMAXCONN=200`) + perebutan CPU loopback antara k6 dan server pada 2 core.
    - Di lingkungan LAN nyata (k6/klien di perangkat terpisah + siswa login secara alami dalam rentang beberapa detik atau bergelombang per ruang), beban CPU laptop server akan lebih rendah dan koneksi tersebar merata.
+
+---
+
+# Hasil Pengujian Iterasi 2 (Group Commit Adaptif, `sync=full`, PIN HMAC, Afinitas Core)
+
+> **Catatan Perubahan & Keterbatasan Uji:**
+> - **Group commit adaptif**: timer flush tetap 50 ms diganti dengan drain non-blocking (`batch_linger=0ms`), dan default diubah ke `synchronous=full`.
+> - **Klarifikasi `crashcheck`**: uji kill proses (`taskkill /F` / `kill -9`) **tidak** membedakan `normal` vs `full` (keduanya 0 jawaban hilang saat proses dimatikan paksa); `full` dipilih sebagai default untuk melindungi data dari mati listrik mendadak / OS crash.
+> - **Keterbatasan satu mesin**: seluruh pengukuran di bawah dilakukan pada **satu laptop Windows (i5-6300U 2C/4T, 8 GB RAM, SSD)** via loopback `127.0.0.1` dengan pemisahan afinitas core (`cat-server.exe` = mask `0xC` / CPU 2–3, prioritas `High`; `cat-loadgen.exe` = mask `0x3` / CPU 0–1, prioritas `BelowNormal`).
+> - **Klaim kapasitas yang sah**: angka di bawah membuktikan **sisi server** sangat lega hingga **~300 siswa serentak** (`sync=full`, 0% error). Kapasitas **1000 siswa nyata** dan kapasitas **WiFi/router sekolah** belum terbukti oleh uji loopback ini dan **wajib diverifikasi per lokasi menggunakan Mode Gladi (`/gladi`)**.
+
+## Perbandingan Sebelum vs Sesudah (Latensi Tulis Saat Beban Ringan — 30 Klien, `sync=full`)
+
+| Metrik | Iterasi 1 (Timer 50 ms, k6) | Iterasi 2 (Adaptif `linger=0ms`, Histogram Sisi Server) | Perubahan |
+| --- | ---: | ---: | --- |
+| `save_answer` p50 / p95 | — / 57.86 ms (stress), 75.10 ms (normal) | **8.14 ms / 22.58 ms** | Turun ~3x |
+| `heartbeat` p50 / p95 | — / 55.93 ms (stress), 71.56 ms (normal) | **7.95 ms / 17.50 ms** | Turun ~3–4x |
+| `submit` p50 / p95 | — / 60.90 ms (stress), 66.43 ms (normal) | **9.67 ms / 19.62 ms** | Turun ~3x |
+| `writer.queue_wait` p50 / p95 | *(belum diukur)* | **0.32 ms / 9.02 ms** | Tidak lagi tertahan 50 ms |
+| `writer.commit_duration` p50 / p95 | *(belum diukur)* | **3.95 ms / 13.15 ms** | Fsync SSD `FULL` |
+
+## Ringkasan Pengujian Iterasi 2 (`cmd/loadgen`, `sync=full`, `retry=true`)
+
+| Skenario | Klien | Stagger | Mode Afinitas | Server `login` p95 (ms) | Server `start` p95 (ms) | Server `save_answer` p95 (ms) | Server `submit` p95 (ms) | Writer `queue_wait` p95 (ms) | Writer `commit` p95 (ms) | Retry | Menyerah (`giveup`) | Server Sys RAM (MB) | Status |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `normal` (`stress=true`, +media) | 30 | `5s` | srv=`0xC`/High, lg=`0x3`/BelowNormal | 38.75 | 33.93 | 22.58 | 19.62 | 9.02 | 13.15 | 0 | 0 | 31.6 | **LULUS** |
+| `spike-start` | 300 | `5s` | srv=`0xC`/High, lg=`0x3`/BelowNormal | 22.65 | 31.90 | — | — | 8.47 | 9.81 | 0 | 0 | 31.6 | **LULUS** |
+| `spike-submit` | 300 | `5s` | srv=`0xC`/High, lg=`0x3`/BelowNormal | 88.24 | 120.00 | 92.57 | 19.90 | 29.35 | 9.80 | 0 | 0 | 112.2 | **LULUS** |
+| `normal` (`stress=true`, +media) | 300 | `5s` | srv=`0xC`/High, lg=`0x3`/BelowNormal | 40.00 | 42.94 | 19.89 | 12.50 | 8.58 | 8.09 | 0 | 0 | 76.6 | **LULUS** |
+| `spike-start` (burst ekstrem) | 1000 | `0s` | srv=`0xC`/High, lg=`0x3`/BelowNormal | 974.43 | 1740.55 | — | — | 590.46 | 119.17 | 0 | 0 | 915.7 | GAGAL (`login` p95 > 500ms di burst t=0) |
+
+## Template Uji Lapangan (Mode Gladi di WiFi Sekolah)
+
+| Tanggal | Lokasi / Ruang | Router / AP | Jumlah HP Ikut | Unduh p50 (dtk) | Unduh p95 (dtk) | Unduh Maks (dtk) | Total Retry | Total Gagal | Lampu Lalu Lintas | Keputusan |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| | | | | | | | | | | |
+

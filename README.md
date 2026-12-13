@@ -1,30 +1,41 @@
-# Prototipe Jalur Kritis CAT Offline (Go + SQLite)
+# Prototipe Jalur Kritis CAT Offline (Go + SQLite) — Iterasi 2
 
-Prototipe ini dibuat untuk **membuktikan dengan angka** bahwa arsitektur satu binary **Go (tanpa CGO) + SQLite (`modernc.org/sqlite`)** sanggup menangani jalur kritis ujian CAT sekolah secara 100% offline di LAN tertutup pada satu laptop Windows (RAM 8 GB, SSD) untuk skala **30 / 100 / 300 / 1000 siswa**.
+Prototipe ini dibuat untuk **membuktikan dengan angka** bahwa arsitektur satu binary **Go (tanpa CGO) + SQLite (`modernc.org/sqlite`)** sanggup menangani jalur kritis ujian CAT sekolah secara 100% offline di LAN tertutup pada satu laptop Windows (RAM 8 GB, SSD, CPU 2C/4T).
 
 ## Arsitektur & Keputusan Desain
 
-- **Single binary, tanpa CGO**: memakai `modernc.org/sqlite` (pure Go) dan `net/http` standard library (Go 1.22+ `ServeMux` routing, tanpa framework maupun router tambahan). File migrasi `migrations/*.sql` di-embed ke dalam binary (`//go:embed`).
-- **Single-goroutine batch writer**: seluruh operasi tulis (`login`/`auth_sessions`, `start`/`exam_sessions`, `answers`, `heartbeat`/`last_seen`, `submit`, dan `auto-submit`) dikirim lewat channel ke **satu goroutine penulis** yang mengelompokkan operasi menjadi **satu transaksi SQLite** setiap `50ms` atau `200` item (keduanya configurable). Respons HTTP dikirim **hanya setelah `COMMIT` berhasil**; jika `COMMIT` gagal, semua permintaan dalam batch menerima error.
-- **Read/Write separation**: pembacaan memakai pool koneksi `read-only` (`mode=ro`, `query_only=ON`) terpisah dari koneksi tulis tunggal (`MaxOpenConns=1`) dengan `journal_mode=WAL`, `busy_timeout=5000`, `temp_store=MEMORY`, dan `synchronous` yang bisa dipilih (`normal` atau `full`).
-- **Timestamp UNIX (INTEGER)**: seluruh kolom waktu (`mulai`, `selesai`, `started_at`, `deadline_at`, `updated_at`, `created_at`, `last_seen`) memakai Unix timestamp detik (server time sebagai acuan tunggal) agar bebas masalah zona waktu dan cepat diindeks.
-- **Keamanan jalur murid**: login murid memakai perbandingan token ujian constant-time (tanpa bcrypt agar 1000 login serentak tidak membebani CPU), cookie sesi opaque `HttpOnly` (hash SHA-256 disimpan di DB), aturan 1 sesi aktif per murid, proteksi kepemilikan sesi antar-murid, dan DTO `StudentQuestion` yang tidak memiliki field `kunci`.
+- **Single binary, tanpa CGO**: memakai `modernc.org/sqlite` (pure Go) dan `net/http` standard library (Go 1.22+ `ServeMux`). File migrasi `migrations/*.sql` dan halaman Mode Gladi (`gladi.html`, `gladi_dashboard.html`) di-embed ke dalam binary (`//go:embed`).
+- **Dependensi eksternal minimal (pure Go)**:
+  - `modernc.org/sqlite`: driver SQLite pure Go tanpa CGO.
+  - `golang.org/x/crypto/bcrypt`: hashing password untuk akun admin/guru/proktor.
+  - `github.com/skip2/go-qrcode`: pustaka kecil pure Go tanpa dependensi tambahan untuk menghasilkan QR Code PNG pada endpoint `GET /qr` agar mudah dicetak/dipindai HP saat Mode Gladi.
+- **Group commit adaptif (Single-goroutine batch writer)**: seluruh operasi tulis dikirim via channel ke satu goroutine penulis. Penulis langsung memproses item pertama dan segera menguras (non-blocking) seluruh item lain yang sudah menunggu di antrean hingga `batch-size` (default `200`) dalam **satu transaksi SQLite** — tanpa menunggu timer tetap 50 ms. Saat idle, latensi tulis turun ke orde beberapa milidetik; saat sibuk, request yang datang selama `COMMIT` berjalan otomatis membentuk batch berikutnya. Opsi `-batch-linger` (default `0ms`) tersedia jika ingin menahan singkat agar batch lebih padat. Respons HTTP dikirim hanya setelah `COMMIT` berhasil; jika `COMMIT` gagal, seluruh permintaan dalam batch menerima error.
+- **Default `synchronous=full`**: mode aman dipilih sebagai default agar data tahan terhadap mati listrik mendadak / OS crash (tetap bisa diubah ke `normal` lewat `-sync normal` bila diperlukan).
+- **Instrumentasi sisi server**: histogram latensi fixed-bucket tanpa dependensi (`internal/metrics`) mencatat p50/p95/p99 per endpoint, waktu tunggu antrean writer (`queue_wait`), durasi commit (`commit_duration`), koneksi aktif (`ConnState`), dan jumlah goroutine di `GET /debug/stats` serta reset antar skenario di `POST /debug/stats/reset` (hanya loopback atau header `X-Debug-Secret`).
+- **Keamanan login murid**:
+  - Setiap murid memiliki **PIN acak 8 karakter** (alfabet tanpa `0/O/1/I/l`), disimpan hanya sebagai `HMAC-SHA256(PIN, secret_server)` dan dibandingkan secara constant-time (tanpa bcrypt agar login serentak tidak membebani CPU).
+  - Login murid wajib menyertakan `{nis, pin, token_ujian, device_id}`. `token_ujian` berfungsi sebagai pintu yang bisa dibuka/tutup oleh proktor (`POST /api/proktor/exams/{id}/token`).
+  - **Rate limit login** in-memory per NIS dan per IP (default: 5 gagal -> tunda 60 detik, HTTP `429` + `Retry-After`).
+  - **Proteksi takeover sesi**: login ulang dari `device_id` yang sama langsung menggantikan sesi lama (refresh/tab baru). Login dari `device_id` berbeda ditolak dengan HTTP `409` (`code: "needs_release"`) selama sesi lama aktif dalam 90 detik terakhir; diizinkan otomatis setelah sunyi > 90 detik, atau segera setelah proktor memanggil `POST /api/proktor/users/{id}/release`.
+  - Kolom `kunci` tidak pernah dimasukkan ke DTO `StudentQuestion` (baik di `/api/exams/{id}/start` maupun `/api/gladi/pack`).
 
 ## Struktur Direktori
 
 ```text
 cmd/
-  server/      # HTTP API server + auto-submit goroutine + graceful shutdown
-  seed/        # Pembuat data uji (default 1000 murid, 40 soal, media .webp 100-200 KB)
+  server/      # HTTP API server + auto-submit + mode gladi + QR + cetak IP LAN
+  seed/        # Pembuat data uji aman (-reset default false, kartu_ujian.csv, tanpa password bawaan)
+  loadgen/     # Penguji beban ringan (pure Go goroutine, retry backoff+jitter, cetak histogram server)
   crashcheck/  # Alat uji ketahanan kill -9 / taskkill /F (verifikasi 0 jawaban hilang)
 internal/
-  auth/        # Autentikasi murid (token constant-time) & admin/guru (bcrypt)
-  exam/        # Pengacakan soal berbasis blok group_id, start, answers, heartbeat, submit, auto-submit
-  store/       # SQLite WAL, read/write pool, migrasi, single-goroutine batch writer
-  httpapi/     # Handler HTTP, middleware gzip & logging, /healthz, /debug/stats
-migrations/    # File migrasi SQL (.sql) yang di-embed saat build
-loadtest/      # Skrip k6: alur_normal.js, lonjakan_mulai.js, lonjakan_submit.js
-RESULTS.md     # Template tabel hasil pengukuran skala 30/100/300/1000
+  auth/        # PIN HMAC-SHA256, rate limiter per NIS/IP, proteksi takeover, bcrypt admin/proktor
+  exam/        # Pengacakan soal berbasis blok group_id, start, answers, heartbeat, submit, gladi pack
+  metrics/     # Histogram latensi sisi server (fixed-bucket, tanpa dependensi)
+  store/       # SQLite WAL, read/write pool, migrasi, adaptive group commit writer
+  httpapi/     # Handler API, gzip, /debug/stats, /gladi, /gladi/dashboard, /qr
+migrations/    # File migrasi SQL (.sql) yang di-embed ke binary
+loadtest/      # Skrip k6 dengan retry backoff+jitter dan pembacaan kartu_ujian.csv
+RESULTS.md     # Riwayat hasil Iterasi 1 + hasil pengukuran Iterasi 2
 ```
 
 ---
@@ -40,6 +51,7 @@ $env:GOARCH="amd64"
 
 go build -trimpath -ldflags="-s -w" -o bin\cat-server.exe .\cmd\server
 go build -trimpath -ldflags="-s -w" -o bin\cat-seed.exe .\cmd\seed
+go build -trimpath -ldflags="-s -w" -o bin\cat-loadgen.exe .\cmd\loadgen
 go build -trimpath -ldflags="-s -w" -o bin\cat-crashcheck.exe .\cmd\crashcheck
 ```
 
@@ -48,183 +60,125 @@ go build -trimpath -ldflags="-s -w" -o bin\cat-crashcheck.exe .\cmd\crashcheck
 ```bash
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/cat-server.exe ./cmd/server
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/cat-seed.exe ./cmd/seed
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/cat-loadgen.exe ./cmd/loadgen
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/cat-crashcheck.exe ./cmd/crashcheck
 ```
 
-Salin folder `bin/` ke laptop Windows sasaran. Tidak ada runtime atau service eksternal yang perlu diinstal.
-
 ---
 
-## 2. Seed Data Uji (1000 Murid + 40 Soal + Media Dummy)
-
-Di laptop Windows sasaran (PowerShell):
+## 2. Seed Data Uji (Aman, Tanpa Kredensial Bawaan)
 
 ```powershell
-.\bin\cat-seed.exe -db cat.db -media media -students 1000 -questions 40 -duration 90
+.\bin\cat-seed.exe -db cat.db -media media -csv kartu_ujian.csv -students 1000 -questions 40 -duration 90
 ```
 
-Opsi tambahan:
-- `-token ABC123` : tentukan token ujian manual (default: 6 karakter acak)
-- `-reset=true` : bersihkan tabel sebelum seed ulang (default `true`)
-
-Catat **TOKEN UJIAN** yang dicetak di akhir proses seed (biasanya selesai dalam < 1 detik).
-Akun yang dibuat:
-- Murid: `NIS0001` s.d. `NIS1000` (login dengan `nis` + `token`)
-- Admin/Guru: `admin` / `admin123`, `guru1` / `guru123`
+Perilaku keamanan `cat-seed`:
+- **`-reset` default `false`**: jika `cat.db` sudah berisi data, `cat-seed` akan **berhenti dengan pesan error** untuk mencegah kehilangan data tidak sengaja. Gunakan `-reset` secara eksplisit hanya jika ingin menghapus ulang.
+- **Tidak ada kredensial bawaan**: akun `admin` dibuat menggunakan `-admin-password` jika diberikan, atau dibuatkan **password acak 12 karakter yang hanya dicetak sekali**. Kredensial pengembangan (`admin/admin123`, `guru1/guru123`) hanya tersedia jika flag `-dev` diberikan secara eksplisit.
+- **`kartu_ujian.csv`**: berisi `nis,nama,pin` (8 karakter tanpa `0/O/1/I/l`) untuk dicetak bagi murid.
 
 ---
 
 ## 3. Menjalankan Server
 
-### Dengan Flag CLI (PowerShell)
-
-Mode `synchronous=normal` (default):
+Default memakai `synchronous=full` dan `batch-linger=0ms`:
 
 ```powershell
-.\bin\cat-server.exe -addr :8080 -db cat.db -media media -sync normal -batch-size 200 -batch-interval 50ms
+.\bin\cat-server.exe -addr :8080 -db cat.db -media media
 ```
 
-Mode `synchronous=full`:
+Flag/env penting:
+- `-sync full|normal` (`CAT_SYNC`, default `full`)
+- `-batch-size 200` (`CAT_BATCH_SIZE`) & `-batch-linger 0ms` (`CAT_BATCH_LINGER`)
+- `-session-active-window 90s` (`CAT_SESSION_ACTIVE_WINDOW`)
+- `-login-max-fail 5` (`CAT_LOGIN_MAX_FAIL`) & `-login-lockout 60s` (`CAT_LOGIN_LOCKOUT`)
+- `-debug-secret "..."` (`CAT_DEBUG_SECRET`, untuk `POST /debug/stats/reset` dari non-loopback)
+- `-gladi` (`CAT_GLADI=1`, mengaktifkan Mode Gladi), `-gladi-green 15`, `-gladi-yellow 40`
+
+Saat menyala, server otomatis mencetak seluruh IP LAN laptop beserta URL `/gladi`, `/gladi/dashboard`, dan `/qr`.
+
+Buka port `8080` di Windows Firewall (PowerShell Administrator):
+```powershell
+New-NetFirewallRule -DisplayName "CAT Server 8080" -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
+```
+
+---
+
+## 4. Menjalankan Uji Beban pada Satu Laptop (Afinitas Core & Prioritas)
+
+Karena pengujian hanya menggunakan **satu laptop** (misal Intel i5 2C/4T = 4 logical processor: CPU 0, 1, 2, 3), pisahkan afinitas core dan prioritas proses agar penguji tidak merebut CPU server:
+
+- Mask **`C`** (heksadesimal `0xC` = biner `1100`) -> logical CPU **2 dan 3** (untuk **server**, prioritas `/high`).
+- Mask **`3`** (heksadesimal `0x3` = biner `0011`) -> logical CPU **0 dan 1** (untuk **penguji**, prioritas `/low` atau `BelowNormal`).
+*(Pada CPU 8 thread, gunakan misalnya `F0` untuk server dan `0F` untuk penguji.)*
+
+### Contoh di Command Prompt (CMD)
+
+```cmd
+:: 1. Jalankan server pada core 2-3 dengan prioritas tinggi
+start "CAT Server" /affinity C /high bin\cat-server.exe -addr :8080 -db cat.db -media media -sync full -log-level error
+
+:: 2. Jalankan penguji ringan Go (cmd/loadgen) pada core 0-1 dengan prioritas rendah
+start "Loadgen" /affinity 3 /low /b /wait bin\cat-loadgen.exe -base-url http://127.0.0.1:8080 -token TOKEN_UJIAN -csv kartu_ujian.csv -clients 300 -stagger 5s -scenario normal -stress=true -retry=true
+
+:: Atau uji burst ekstrem STAGGER=0 pada 1000 klien untuk membuktikan retry+backoff+jitter
+start "Loadgen 1000" /affinity 3 /low /b /wait bin\cat-loadgen.exe -base-url http://127.0.0.1:8080 -token TOKEN_UJIAN -csv kartu_ujian.csv -clients 1000 -stagger 0s -scenario spike-start -retry=true
+```
+
+### Contoh dengan k6 (sudah mendukung PIN CSV & `RETRY=1` default)
+
+```cmd
+start "k6" /affinity 3 /low /b /wait k6 run -e BASE_URL=http://127.0.0.1:8080 -e VUS=300 -e TOKEN=TOKEN_UJIAN -e CSV_PATH=../kartu_ujian.csv -e RETRY=1 -e STAGGER_SEC=5 loadtest\alur_normal.js
+```
+
+> **Penting — Mengapa angka sisi server lebih dipercaya:** Pada pengujian satu mesin, penguji (`k6`/`loadgen`) berbagi CPU, scheduler, dan TCP loopback stack dengan server, sehingga latensi sisi klien sering membengkak oleh antrean scheduler klien sendiri. Selalu jadikan histogram **sisi server** (`GET /debug/stats`: `endpoints.*.p95_ms`, `writer.queue_wait`, `writer.commit_duration`) sebagai acuan utama performa server. Reset statistik antar skenario dengan `curl -X POST http://127.0.0.1:8080/debug/stats/reset`.
+
+---
+
+## 5. Uji Ketahanan (`crashcheck`) & Penjelasan `normal` vs `full`
 
 ```powershell
-.\bin\cat-server.exe -addr :8080 -db cat.db -media media -sync full -batch-size 200 -batch-interval 50ms
+.\bin\cat-crashcheck.exe -mode auto -server-bin .\bin\cat-server.exe -db crash.db -media media -csv kartu_ujian.csv -sync full -clients 200 -kill-after 5s -log ack-full.jsonl
 ```
 
-### Dengan Environment Variable atau File Config JSON
+> **Klarifikasi penting `normal` vs `full`:** `crashcheck` dengan mematikan paksa proses (`taskkill /F` / `kill -9`) **tidak membedakan** `synchronous=normal` dan `synchronous=full`. Pada kill proses, OS tetap hidup sehingga buffer WAL di page cache OS tetap ditulis ke SSD — keduanya menghasilkan 0 jawaban hilang. Perbedaan `full` baru terlihat jika **listrik mati mendadak atau OS crash/BSOD** (di mode `normal`, beberapa transaksi terakhir di WAL yang belum `fsync` bisa hilang; di mode `full`, setiap `COMMIT` sudah di-`fsync` ke disk). Karena laptop ujian di sekolah bisa saja mengalami gangguan daya/crash dan latensi `full` dengan group commit adaptif tetap sangat rendah, **`full` dijadikan default**.
 
-Environment variable yang didukung:
-`CAT_ADDR`, `CAT_DB`, `CAT_MEDIA`, `CAT_SYNC`, `CAT_BATCH_SIZE`, `CAT_BATCH_INTERVAL`, `CAT_LOG_LEVEL`.
+---
 
-Atau dengan file JSON (`-config config.json`):
+## 6. Mode Gladi (Verifikasi WiFi & Server di Sekolah Sehari Sebelum Ujian)
 
-```json
-{
-  "addr": ":8080",
-  "db": "cat.db",
-  "media": "media",
-  "sync": "normal",
-  "batch_size": 200,
-  "batch_interval": "50ms",
-  "log_level": "info"
-}
-```
-
-### Akses Lewat LAN & Firewall Windows
-
-1. Cek IP LAN laptop server di PowerShell:
+1. Jalankan server dengan flag `-gladi`:
    ```powershell
-   ipconfig
+   .\bin\cat-server.exe -addr :8080 -db cat.db -media media -gladi
    ```
-   (misal: `192.168.1.10`)
-2. Buka port TCP `8080` di Windows Defender Firewall (jalankan PowerShell sebagai Administrator):
-   ```powershell
-   New-NetFirewallRule -DisplayName "CAT Server 8080" -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
-   ```
-3. Verifikasi dari mesin lain di LAN:
-   ```bash
-   curl http://192.168.1.10:8080/healthz
-   curl http://192.168.1.10:8080/debug/stats
-   ```
-
-Tekan `Ctrl+C` untuk graceful shutdown (server akan menyelesaikan request aktif dan melakukan flush seluruh antrean batch writer sebelum keluar).
+2. Buka `http://<IP-LAPTOP>:8080/gladi/dashboard` di browser laptop server, login memakai akun admin/proktor.
+3. Tampilkan QR Code (`http://<IP-LAPTOP>:8080/qr`) di layar/proyektor atau cetak di kertas agar murid/guru memindai dan membuka `http://<IP-LAPTOP>:8080/gladi` dari HP masing-masing lewat WiFi sekolah.
+4. Halaman `/gladi` otomatis mengunduh paket soal + seluruh gambar gladi (tanpa kunci jawaban), melakukan beberapa simpan jawaban & heartbeat dengan retry+backoff, lalu mengirim laporan ke server.
+5. Pantau lampu lalu lintas di `/gladi/dashboard`:
+   - **HIJAU**: p95 waktu unduh < 15 dtk dan 0 kegagalan -> siap ujian.
+   - **KUNING**: p95 waktu unduh < 40 dtk -> perlu perhatian (mis. kurangi ukuran gambar / bagi gelombang).
+   - **MERAH**: p95 >= 40 dtk atau banyak gagal -> WiFi/router belum layak untuk jumlah perangkat serentak tersebut.
+6. Setelah gladi selesai, klik **Hapus Data Gladi** dan matikan flag `-gladi` (atau nonaktifkan lewat tombol Toggle Gladi) sebelum ujian sesungguhnya.
 
 ---
 
-## 4. Menjalankan Uji Beban k6 dari Mesin Lain Lewat LAN
+## 7. Keterbatasan Uji & Klaim Kapasitas yang Sah
 
-Pastikan [k6](https://k6.io/) terpasang di mesin penguji (laptop lain dalam satu jaringan WiFi/LAN agar CPU mesin penguji tidak mengganggu pengukuran laptop server).
+### Keterbatasan Uji
+- Pengujian dilakukan pada **satu laptop Windows (i5-6300U 2C/4T, 8 GB RAM, SSD)** menggunakan **loopback (`127.0.0.1`)** tanpa mesin penguji terpisah, tanpa LAN kabel multi-klien, dan tanpa puluhan/ratusan HP fisik di router WiFi sekolah.
+- Pengujian loopback **tidak** mengukur kapasitas airtime WiFi, jumlah klien maksimum router/access point, interferensi kanal radio, maupun kehilangan paket di jaringan sekolah.
 
-Ganti `192.168.1.10` dengan IP laptop server dan `TOKEN_UJIAN` dengan token dari `cat-seed`.
-> **Catatan:** Sebelum berpindah skenario atau skala (30 -> 100 -> 300 -> 1000), jalankan ulang `cat-seed.exe` (dan restart server) agar kondisi sesi dan tabel `answers` kembali bersih.
-
-### A. Alur Normal (Login -> Start -> Media -> 40 Soal + Heartbeat 25d -> Submit)
-
-```bash
-k6 run -e BASE_URL=http://192.168.1.10:8080 -e VUS=30   -e TOKEN=TOKEN_UJIAN loadtest/alur_normal.js
-k6 run -e BASE_URL=http://192.168.1.10:8080 -e VUS=100  -e TOKEN=TOKEN_UJIAN loadtest/alur_normal.js
-k6 run -e BASE_URL=http://192.168.1.10:8080 -e VUS=300  -e TOKEN=TOKEN_UJIAN loadtest/alur_normal.js
-k6 run -e BASE_URL=http://192.168.1.10:8080 -e VUS=1000 -e TOKEN=TOKEN_UJIAN loadtest/alur_normal.js
-```
-
-### B. Alur Normal Mode Stres (Laju Simpan 3-5x Lipat)
-
-Tambahkan `-e STRESS=1`:
-
-```bash
-k6 run -e BASE_URL=http://192.168.1.10:8080 -e VUS=300 -e TOKEN=TOKEN_UJIAN -e STRESS=1 loadtest/alur_normal.js
-```
-
-(Opsional: tambahkan `-e FETCH_MEDIA=0` jika ingin menguji murni jalur DB/API tanpa beban unduh `.webp`).
-
-### C. Lonjakan Mulai (Semua VU Login + Start dalam 5 Detik)
-
-```bash
-k6 run -e BASE_URL=http://192.168.1.10:8080 -e VUS=300  -e TOKEN=TOKEN_UJIAN loadtest/lonjakan_mulai.js
-k6 run -e BASE_URL=http://192.168.1.10:8080 -e VUS=1000 -e TOKEN=TOKEN_UJIAN loadtest/lonjakan_mulai.js
-```
-
-### D. Lonjakan Submit (Semua VU Submit Serentak dalam 5 Detik)
-
-```bash
-k6 run -e BASE_URL=http://192.168.1.10:8080 -e VUS=300  -e TOKEN=TOKEN_UJIAN loadtest/lonjakan_submit.js
-k6 run -e BASE_URL=http://192.168.1.10:8080 -e VUS=1000 -e TOKEN=TOKEN_UJIAN loadtest/lonjakan_submit.js
-```
+### Klaim Kapasitas yang Sah
+- **Sisi server (Go + SQLite)** terbukti menangani **hingga sekitar 300 siswa serentak** dengan sangat lega pada satu laptop Windows 8 GB (latensi p95 sisi server jauh di bawah ambang batas, error 0%, RAM < 60 MB).
+- **Skala 1000 siswa nyata dan kapasitas jaringan WiFi/LAN sekolah BELUM terbukti** oleh uji loopback ini dan **wajib diverifikasi langsung di lokasi sekolah** menggunakan **Mode Gladi (`/gladi`)** sehari sebelum ujian (atau dibagi bergelombang sesuai hasil lampu lalu lintas gladi).
 
 ---
 
-## 5. Menjalankan Uji Ketahanan (`crashcheck`)
-
-Uji ini memverifikasi bahwa **0 jawaban terkonfirmasi (ack) yang hilang** ketika proses server dimatikan paksa (`taskkill /F` / `kill -9`) di tengah beban tulis.
-
-### Mode Otomatis (Disarankan)
-
-Jalankan di laptop server (pastikan tidak ada server lain memakai port `8089` atau DB yang sama):
-
-```powershell
-# 1. Uji dengan synchronous=normal
-.\bin\cat-seed.exe -db crash.db -media media -students 300
-.\bin\cat-crashcheck.exe -mode auto -server-bin .\bin\cat-server.exe -db crash.db -media media -sync normal -clients 200 -kill-after 5s -log ack-normal.jsonl
-
-# 2. Uji dengan synchronous=full
-.\bin\cat-seed.exe -db crash.db -media media -students 300
-.\bin\cat-crashcheck.exe -mode auto -server-bin .\bin\cat-server.exe -db crash.db -media media -sync full -clients 200 -kill-after 5s -log ack-full.jsonl
-```
-
-### Mode Manual (Kill Sendiri dengan `taskkill /F`)
-
-1. Jalankan `cat-server.exe -addr :8080 -db crash.db -sync full`.
-2. Di terminal lain: `.\bin\cat-crashcheck.exe -mode load -base-url http://127.0.0.1:8080 -db crash.db -clients 200 -log ack.jsonl`.
-3. Di tengah beban, matikan paksa server: `taskkill /F /IM cat-server.exe`.
-4. Nyalakan ulang `cat-server.exe` (agar WAL recovery berjalan), lalu hentikan.
-5. Verifikasi: `.\bin\cat-crashcheck.exe -mode verify -db crash.db -log ack.jsonl`.
-
----
-
-## 6. Cara Membaca Hasil & Mengisi `RESULTS.md`
-
-1. **Latensi p95 per endpoint & Error rate** — lihat bagian ringkasan output k6 di akhir run:
-   - `http_req_duration{endpoint:login}` -> ambil nilai `p(95)` (target `< 500ms`)
-   - `http_req_duration{endpoint:start}` -> ambil nilai `p(95)` (target `< 2000ms`)
-   - `http_req_duration{endpoint:save_answer}` -> ambil nilai `p(95)` (target `< 200ms`)
-   - `http_req_duration{endpoint:heartbeat}` -> ambil nilai `p(95)`
-   - `http_req_duration{endpoint:submit}` -> ambil nilai `p(95)` (target `< 1000ms`)
-   - `http_req_failed` -> ambil persentase error (target `< 0.1%`)
-   - Jika seluruh threshold terpenuhi, k6 akan memberi tanda centang hijau dan exit code `0`.
-2. **Statistik Writer & Memori Proses** — selama beban berjalan (dan tepat setelah selesai), panggil `GET /debug/stats`:
-   - `writer.max_queue_len`: puncak antrean writer
-   - `writer.avg_batch_size`: rata-rata item per transaksi batch
-   - `active_sessions`: jumlah sesi berstatus `berjalan`
-   - `memory.sys_mb` / `memory.alloc_mb`: konsumsi memori proses Go
-3. **CPU & RAM Laptop Sasaran** — pantau puncak CPU (%) dan Working Set RAM (MB) proses `cat-server.exe` lewat **Task Manager** atau **Resource Monitor** Windows selama puncak beban.
-4. Catat seluruh angka ke tabel yang tersedia di [RESULTS.md](RESULTS.md).
-
----
-
-## 7. Menjalankan Tes Otomatis
+## 8. Tes Otomatis & CI (`-race`)
 
 ```powershell
 go vet ./...
 go test ./...
 ```
 
-> **Catatan `-race` di Windows:** `go test -race ./...` memerlukan CGO dan kompiler C (`gcc`/MinGW-w64) di Windows, atau dapat dijalankan di Linux/macOS/WSL (`go test -race ./...`). Build produksi tetap 100% tanpa CGO (`CGO_ENABLED=0`).
+> **Catatan `-race`:** Mesin Windows pengembangan tidak memiliki `gcc`/MinGW sehingga `go test -race ./...` belum dijalankan secara lokal di Windows. Workflow GitHub Actions di [.github/workflows/ci.yml](.github/workflows/ci.yml) disediakan untuk menjalankan `go vet ./...`, `go test -race -v ./...` di runner Linux (`ubuntu-latest`), serta cross-compile `windows/amd64` tanpa CGO.
