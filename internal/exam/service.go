@@ -374,7 +374,7 @@ func (s *Service) Heartbeat(ctx context.Context, sessionID, userID int64, tokenH
 	}
 
 	nowUnix := s.now().Unix()
-	if err := s.store.UpdateLastSeen(ctx, tokenHash, nowUnix); err != nil {
+	if err := s.store.UpdateLastSeen(ctx, tokenHash, userID, nowUnix); err != nil {
 		return nil, err
 	}
 

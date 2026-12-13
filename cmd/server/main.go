@@ -24,49 +24,52 @@ import (
 )
 
 type Config struct {
-	Addr                string  `json:"addr"`
-	DBPath              string  `json:"db"`
-	MediaDir            string  `json:"media"`
-	SyncMode            string  `json:"sync"`
-	BatchSize           int     `json:"batch_size"`
-	BatchLinger         string  `json:"batch_linger"`
-	DebugSecret         string  `json:"debug_secret"`
-	HMACSecret          string  `json:"hmac_secret"`
-	SessionActiveWindow string  `json:"session_active_window"`
-	WaitingTimeout      string  `json:"waiting_timeout"`
-	MaxEssayLen         int     `json:"max_essay_len"`
-	LoginMaxFail        int     `json:"login_max_fail"`
-	LoginLockout        string  `json:"login_lockout"`
-	GladiEnabled        bool    `json:"gladi"`
-	GladiExamID         int64   `json:"gladi_exam_id"`
-	GladiGreenSec       float64 `json:"gladi_green_sec"`
-	GladiYellowSec      float64 `json:"gladi_yellow_sec"`
-	LogLevel            string  `json:"log_level"`
+	Addr                   string  `json:"addr"`
+	DBPath                 string  `json:"db"`
+	MediaDir               string  `json:"media"`
+	SyncMode               string  `json:"sync"`
+	BatchSize              int     `json:"batch_size"`
+	BatchLinger            string  `json:"batch_linger"`
+	HeartbeatFlushInterval string  `json:"heartbeat_flush_interval"`
+	DebugSecret            string  `json:"debug_secret"`
+	HMACSecret             string  `json:"hmac_secret"`
+	SessionActiveWindow    string  `json:"session_active_window"`
+	WaitingTimeout         string  `json:"waiting_timeout"`
+	MaxEssayLen            int     `json:"max_essay_len"`
+	LoginMaxFail           int     `json:"login_max_fail"`
+	LoginLockout           string  `json:"login_lockout"`
+	GladiEnabled           bool    `json:"gladi"`
+	GladiExamID            int64   `json:"gladi_exam_id"`
+	GladiGreenSec          float64 `json:"gladi_green_sec"`
+	GladiYellowSec         float64 `json:"gladi_yellow_sec"`
+	LogLevel               string  `json:"log_level"`
 }
 
 type parsedConfig struct {
-	cfg          Config
-	batchLinger  time.Duration
-	activeWindow time.Duration
-	loginLockout time.Duration
+	cfg            Config
+	batchLinger    time.Duration
+	heartbeatFlush time.Duration
+	activeWindow   time.Duration
+	loginLockout   time.Duration
 }
 
 func loadConfig() (parsedConfig, error) {
 	cfg := Config{
-		Addr:                ":8080",
-		DBPath:              "cat.db",
-		MediaDir:            "media",
-		SyncMode:            "full",
-		BatchSize:           200,
-		BatchLinger:         "0ms",
-		SessionActiveWindow: "90s",
-		WaitingTimeout:      "30m",
-		MaxEssayLen:         5000,
-		LoginMaxFail:        5,
-		LoginLockout:        "60s",
-		GladiGreenSec:       15,
-		GladiYellowSec:      40,
-		LogLevel:            "info",
+		Addr:                   ":8080",
+		DBPath:                 "cat.db",
+		MediaDir:               "media",
+		SyncMode:               "full",
+		BatchSize:              200,
+		BatchLinger:            "0ms",
+		HeartbeatFlushInterval: "15s",
+		SessionActiveWindow:    "90s",
+		WaitingTimeout:         "30m",
+		MaxEssayLen:            5000,
+		LoginMaxFail:           5,
+		LoginLockout:           "60s",
+		GladiGreenSec:          15,
+		GladiYellowSec:         40,
+		LogLevel:               "info",
 	}
 
 	configPath := flag.String("config", "", "path to optional JSON config file")
@@ -76,6 +79,7 @@ func loadConfig() (parsedConfig, error) {
 	syncMode := flag.String("sync", "", "SQLite synchronous mode: full|normal (default full)")
 	batchSize := flag.Int("batch-size", 0, "batch writer max items per flush (default 200)")
 	batchLinger := flag.String("batch-linger", "", "optional short wait to coalesce writes (default 0ms)")
+	heartbeatFlush := flag.String("heartbeat-flush", "", "interval to flush in-memory heartbeat last_seen to SQLite (default 15s)")
 	debugSecret := flag.String("debug-secret", "", "optional secret header X-Debug-Secret for POST /debug/stats/reset")
 	hmacSecret := flag.String("hmac-secret", "", "optional HMAC secret for student PIN verification (default: stored in DB)")
 	activeWindow := flag.String("session-active-window", "", "seconds/duration before another device can take over a quiet student session (default 90s)")
@@ -120,6 +124,9 @@ func loadConfig() (parsedConfig, error) {
 	}
 	if v := os.Getenv("CAT_BATCH_LINGER"); v != "" {
 		cfg.BatchLinger = v
+	}
+	if v := os.Getenv("CAT_HEARTBEAT_FLUSH"); v != "" {
+		cfg.HeartbeatFlushInterval = v
 	}
 	if v := os.Getenv("CAT_DEBUG_SECRET"); v != "" {
 		cfg.DebugSecret = v
@@ -169,6 +176,9 @@ func loadConfig() (parsedConfig, error) {
 	if *batchLinger != "" {
 		cfg.BatchLinger = *batchLinger
 	}
+	if *heartbeatFlush != "" {
+		cfg.HeartbeatFlushInterval = *heartbeatFlush
+	}
 	if *debugSecret != "" {
 		cfg.DebugSecret = *debugSecret
 	}
@@ -210,6 +220,10 @@ func loadConfig() (parsedConfig, error) {
 	if err != nil {
 		return parsedConfig{}, err
 	}
+	hbFlushDur, err := time.ParseDuration(cfg.HeartbeatFlushInterval)
+	if err != nil {
+		return parsedConfig{}, err
+	}
 	winDur, err := time.ParseDuration(cfg.SessionActiveWindow)
 	if err != nil {
 		return parsedConfig{}, err
@@ -219,10 +233,11 @@ func loadConfig() (parsedConfig, error) {
 		return parsedConfig{}, err
 	}
 	return parsedConfig{
-		cfg:          cfg,
-		batchLinger:  lingerDur,
-		activeWindow: winDur,
-		loginLockout: lockDur,
+		cfg:            cfg,
+		batchLinger:    lingerDur,
+		heartbeatFlush: hbFlushDur,
+		activeWindow:   winDur,
+		loginLockout:   lockDur,
 	}, nil
 }
 
@@ -255,11 +270,12 @@ func main() {
 
 	reg := metrics.NewRegistry()
 	st, err := store.Open(store.Config{
-		DBPath:      cfg.DBPath,
-		SyncMode:    cfg.SyncMode,
-		BatchSize:   cfg.BatchSize,
-		BatchLinger: batchLinger,
-		Metrics:     reg,
+		DBPath:                 cfg.DBPath,
+		SyncMode:               cfg.SyncMode,
+		BatchSize:              cfg.BatchSize,
+		BatchLinger:            batchLinger,
+		HeartbeatFlushInterval: pc.heartbeatFlush,
+		Metrics:                reg,
 	})
 	if err != nil {
 		logger.Error("failed to open store", "err", err)

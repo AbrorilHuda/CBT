@@ -32,19 +32,21 @@ var (
 )
 
 type Config struct {
-	DBPath           string
-	SyncMode         string // "full" (default) or "normal"
-	BusyTimeoutMs    int
-	ReadMaxOpenConns int
-	BatchSize        int
-	BatchLinger      time.Duration
-	Metrics          *metrics.Registry
+	DBPath                 string
+	SyncMode               string // "full" (default) or "normal"
+	BusyTimeoutMs          int
+	ReadMaxOpenConns       int
+	BatchSize              int
+	BatchLinger            time.Duration
+	HeartbeatFlushInterval time.Duration
+	Metrics                *metrics.Registry
 }
 
 type Store struct {
 	writeDB  *sql.DB
 	readDB   *sql.DB
 	writer   *BatchWriter
+	lastSeen *LastSeenTracker
 	syncMode string
 }
 
@@ -125,15 +127,24 @@ func Open(cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("ping read db: %w", err)
 	}
 
-	return &Store{
+	st := &Store{
 		writeDB:  writeDB,
 		readDB:   readDB,
 		writer:   NewBatchWriter(writeDB, cfg.BatchSize, cfg.BatchLinger, 8192, cfg.Metrics),
 		syncMode: syncMode,
-	}, nil
+	}
+	st.lastSeen = newLastSeenTracker(cfg.HeartbeatFlushInterval, st.FlushLastSeen)
+	return st, nil
 }
 
 func (s *Store) Close() error {
+	// Stop periodic heartbeat flusher and flush remaining in-memory last_seen BEFORE closing writer.
+	if s.lastSeen != nil {
+		s.lastSeen.Stop()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = s.FlushLastSeen(ctx)
+		cancel()
+	}
 	// Flush all pending writes in the batch writer before closing DB handles.
 	if s.writer != nil {
 		s.writer.Close()
@@ -518,7 +529,7 @@ func (s *Store) ListExpiredRunningSessions(ctx context.Context, cutoffUnix int64
 // --- Write queries (ALL routed through single-goroutine BatchWriter) ---
 
 func (s *Store) ReplaceAuthSession(ctx context.Context, sess AuthSession) error {
-	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`DELETE FROM auth_sessions WHERE user_id = ?`, sess.UserID); err != nil {
 			return err
 		}
@@ -528,26 +539,32 @@ func (s *Store) ReplaceAuthSession(ctx context.Context, sess AuthSession) error 
 		)
 		return err
 	})
+	if err == nil && s.lastSeen != nil {
+		s.lastSeen.SetLogin(sess.TokenHash, sess.UserID, sess.DeviceID, sess.LastSeen)
+	}
+	return err
 }
 
 // ReplaceAuthSessionWithPolicy enforces single-device takeover protection for students:
-// - Same device_id: immediately replaces old session (refresh / new tab).
-// - Different device_id: if existing session was seen within activeWindowSec, returns ErrNeedsRelease.
-// - Different device_id and quiet > activeWindowSec: allows takeover and replaces old session.
+//   - Same device_id: immediately replaces old session (refresh / new tab).
+//   - Different device_id: checks effective last_seen (combining DB and in-memory heartbeat map);
+//     if active within activeWindowSec, returns ErrNeedsRelease.
+//   - Different device_id and quiet > activeWindowSec: allows takeover and replaces old session.
 func (s *Store) ReplaceAuthSessionWithPolicy(ctx context.Context, sess AuthSession, activeWindowSec int64) error {
-	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
-		var existingDevice string
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		var existingToken, existingDevice string
 		var existingLastSeen int64
 		err := tx.QueryRow(
-			`SELECT device_id, last_seen FROM auth_sessions WHERE user_id = ? ORDER BY last_seen DESC LIMIT 1`,
+			`SELECT token_hash, device_id, last_seen FROM auth_sessions WHERE user_id = ? ORDER BY last_seen DESC LIMIT 1`,
 			sess.UserID,
-		).Scan(&existingDevice, &existingLastSeen)
+		).Scan(&existingToken, &existingDevice, &existingLastSeen)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if err == nil {
+			effectiveSeen := s.lastSeen.EffectiveLastSeen(sess.UserID, existingToken, existingLastSeen)
 			sameDevice := existingDevice != "" && sess.DeviceID != "" && existingDevice == sess.DeviceID
-			if !sameDevice && (sess.CreatedAt-existingLastSeen) <= activeWindowSec {
+			if !sameDevice && (sess.CreatedAt-effectiveSeen) <= activeWindowSec {
 				return OpError{Err: ErrNeedsRelease}
 			}
 		}
@@ -561,6 +578,10 @@ func (s *Store) ReplaceAuthSessionWithPolicy(ctx context.Context, sess AuthSessi
 		)
 		return err
 	})
+	if err == nil && s.lastSeen != nil {
+		s.lastSeen.SetLogin(sess.TokenHash, sess.UserID, sess.DeviceID, sess.LastSeen)
+	}
+	return err
 }
 
 func (s *Store) ReleaseUserAuthSession(ctx context.Context, userID int64) (int64, error) {
@@ -573,6 +594,9 @@ func (s *Store) ReleaseUserAuthSession(ctx context.Context, userID int64) (int64
 		deleted, _ = res.RowsAffected()
 		return nil
 	})
+	if err == nil && s.lastSeen != nil {
+		s.lastSeen.DeleteUser(userID)
+	}
 	return deleted, err
 }
 
@@ -646,11 +670,13 @@ func (s *Store) ClearGladiReports(ctx context.Context) (int64, error) {
 	return deleted, err
 }
 
-func (s *Store) UpdateLastSeen(ctx context.Context, tokenHash string, nowUnix int64) error {
-	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
-		_, err := tx.Exec(`UPDATE auth_sessions SET last_seen = ? WHERE token_hash = ?`, nowUnix, tokenHash)
-		return err
-	})
+// UpdateLastSeen records last_seen in memory; flushed to SQLite periodically and on shutdown.
+func (s *Store) UpdateLastSeen(_ context.Context, tokenHash string, userID int64, nowUnix int64) error {
+	if s.lastSeen != nil {
+		s.lastSeen.Touch(tokenHash, userID, nowUnix)
+		return nil
+	}
+	return nil
 }
 
 // CreateExamSession inserts a session in status 'menunggu_siap' (timer not started: started_at/deadline_at NULL)
