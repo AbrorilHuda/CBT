@@ -62,6 +62,14 @@ func (s *Service) SetNowFunc(fn func() time.Time) {
 	s.now = fn
 }
 
+func (s *Service) ComputePinHMAC(pin string) string {
+	return ComputePinHMAC(pin, s.hmacSecret)
+}
+
+func (s *Service) ActiveWindowSec() int64 {
+	return s.activeWindowSec
+}
+
 func GenerateToken() (raw string, hash string, err error) {
 	var buf [32]byte
 	if _, err := rand.Read(buf[:]); err != nil {

@@ -161,6 +161,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/admin/backups", s.instrument("admin_backups", s.requireAdminCIDR(s.requireAdmin(http.HandlerFunc(s.handleAdminListBackups)))))
 	s.mux.Handle("GET /setup", s.instrument("setup_page", s.requireAdminCIDR(http.HandlerFunc(s.handleSetupPage))))
 	s.mux.Handle("POST /api/setup", s.instrument("setup_create", s.requireAdminCIDR(http.HandlerFunc(s.handleSetupCreateAdmin))))
+	s.registerPanelRoutes()
 	s.registerGladiRoutes()
 
 	if s.mediaDir != "" {

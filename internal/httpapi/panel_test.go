@@ -1,0 +1,260 @@
+package httpapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPanelEndToEnd_UsersExamsQuestionsMediaGradingAndExport(t *testing.T) {
+	env := setupTestEnv(t)
+	adminCookie := env.loginAdmin(t)
+	studentCookie := env.loginStudent(t, "NIS0001", env.token)
+
+	// 1. Authorization & CIDR guard
+	recForbid := httptest.NewRecorder()
+	reqForbid := httptest.NewRequest(http.MethodGet, "/api/panel/overview", nil)
+	reqForbid.AddCookie(studentCookie)
+	env.handler.ServeHTTP(recForbid, reqForbid)
+	if recForbid.Code != http.StatusForbidden {
+		t.Fatalf("student must be forbidden from /api/panel/overview, got %d", recForbid.Code)
+	}
+
+	recRemote := httptest.NewRecorder()
+	reqRemote := httptest.NewRequest(http.MethodGet, "/api/panel/overview", nil)
+	reqRemote.RemoteAddr = "192.168.55.99:54321"
+	reqRemote.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recRemote, reqRemote)
+	if recRemote.Code != http.StatusForbidden || !strings.Contains(recRemote.Body.String(), `"admin_cidr_denied"`) {
+		t.Fatalf("non-admin CIDR must be rejected, got %d %s", recRemote.Code, recRemote.Body.String())
+	}
+
+	// 2. Import students + verify generated PIN logs in cleanly + reset PIN invalidates old PIN
+	impBody := `{"students":[{"nis":"SANTRI01","nama":"Ahmad Fauzi"},{"nis":"NIS0001","nama":"Duplicate Skip"}]}`
+	recImp := httptest.NewRecorder()
+	reqImp := httptest.NewRequest(http.MethodPost, "/api/panel/users/import", strings.NewReader(impBody))
+	reqImp.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recImp, reqImp)
+	if recImp.Code != http.StatusOK {
+		t.Fatalf("import students failed: %d %s", recImp.Code, recImp.Body.String())
+	}
+	var impOut struct {
+		Created []struct {
+			ID   int64  `json:"id"`
+			NIS  string `json:"nis"`
+			Nama string `json:"nama"`
+			PIN  string `json:"pin"`
+		} `json:"created"`
+		Skipped []string `json:"skipped"`
+	}
+	if err := json.Unmarshal(recImp.Body.Bytes(), &impOut); err != nil {
+		t.Fatalf("unmarshal import: %v", err)
+	}
+	if len(impOut.Created) != 1 || impOut.Created[0].NIS != "SANTRI01" || len(impOut.Created[0].PIN) != 8 || len(impOut.Skipped) != 1 {
+		t.Fatalf("unexpected import response: %+v", impOut)
+	}
+	santriID := impOut.Created[0].ID
+	oldPIN := impOut.Created[0].PIN
+
+	// Reset PIN
+	recReset := httptest.NewRecorder()
+	reqReset := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/panel/users/%d/reset-pin", santriID), nil)
+	reqReset.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recReset, reqReset)
+	if recReset.Code != http.StatusOK {
+		t.Fatalf("reset pin failed: %d %s", recReset.Code, recReset.Body.String())
+	}
+	var resetOut struct {
+		PIN string `json:"pin"`
+	}
+	_ = json.Unmarshal(recReset.Body.Bytes(), &resetOut)
+	if len(resetOut.PIN) != 8 {
+		t.Fatalf("expected 8-char reset PIN, got %q", resetOut.PIN)
+	}
+
+	// 3. Create new exam via panel
+	now := time.Now().Unix()
+	createExamBody := fmt.Sprintf(
+		`{"judul":"UAS Fiqih Ainul Huda","durasi_menit":60,"mulai":%d,"selesai":%d,"token":"AH2026","token_active":true,"aturan":"<p>Baca bismillah.</p><script>evil()</script>"}`,
+		now-600, now+3600,
+	)
+	recEx := httptest.NewRecorder()
+	reqEx := httptest.NewRequest(http.MethodPost, "/api/panel/exams", strings.NewReader(createExamBody))
+	reqEx.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recEx, reqEx)
+	if recEx.Code != http.StatusCreated {
+		t.Fatalf("create exam failed: %d %s", recEx.Code, recEx.Body.String())
+	}
+	var exOut struct {
+		ID     int64  `json:"id"`
+		Token  string `json:"token"`
+		Aturan string `json:"aturan"`
+	}
+	_ = json.Unmarshal(recEx.Body.Bytes(), &exOut)
+	if exOut.ID <= 0 || exOut.Token != "AH2026" || strings.Contains(exOut.Aturan, "<script") {
+		t.Fatalf("unexpected created exam: %+v", exOut)
+	}
+
+	// 4. Upload image via /api/panel/media
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	fw, _ := mw.CreateFormFile("file", "diagram.webp")
+	_, _ = fw.Write([]byte("RIFF0000WEBPpanelupload"))
+	_ = mw.Close()
+
+	recUp := httptest.NewRecorder()
+	reqUp := httptest.NewRequest(http.MethodPost, "/api/panel/media", &mpBuf)
+	reqUp.Header.Set("Content-Type", mw.FormDataContentType())
+	reqUp.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recUp, reqUp)
+	if recUp.Code != http.StatusCreated {
+		t.Fatalf("media upload failed: %d %s", recUp.Code, recUp.Body.String())
+	}
+	var upOut struct {
+		Name string `json:"name"`
+		URL  string `json:"url"`
+	}
+	_ = json.Unmarshal(recUp.Body.Bytes(), &upOut)
+	if upOut.Name == "" || !strings.HasPrefix(upOut.URL, "/media/") {
+		t.Fatalf("unexpected upload response: %+v", upOut)
+	}
+
+	// 5. Add 1 PG question (with XSS + uploaded media) and 1 Esai question to the new exam
+	q1Body := fmt.Sprintf(`{
+		"tipe":"pilihan_ganda",
+		"isi":"<p>Berapa rukun wudhu? <img src=\"%s\" onerror=\"alert(1)\"></p><script>x()</script>",
+		"opsi":[{"kode":"A","teks":"<p>Enam</p>"},{"kode":"B","teks":"<p>Empat</p>"}],
+		"kunci":"A",
+		"poin":60,
+		"media":"%s"
+	}`, upOut.URL, upOut.Name)
+	recQ1 := httptest.NewRecorder()
+	reqQ1 := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/panel/exams/%d/questions", exOut.ID), strings.NewReader(q1Body))
+	reqQ1.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recQ1, reqQ1)
+	if recQ1.Code != http.StatusCreated {
+		t.Fatalf("create PG question failed: %d %s", recQ1.Code, recQ1.Body.String())
+	}
+	var q1Out struct {
+		ID    int64  `json:"id"`
+		Isi   string `json:"isi"`
+		Kunci string `json:"kunci"`
+	}
+	_ = json.Unmarshal(recQ1.Body.Bytes(), &q1Out)
+	if q1Out.Kunci != "A" || strings.Contains(q1Out.Isi, "<script") || strings.Contains(q1Out.Isi, "onerror") {
+		t.Fatalf("unexpected PG question: %+v", q1Out)
+	}
+
+	q2Body := `{"tipe":"esai","isi":"<p>Jelaskan syarat sah shalat.</p>","kunci":"RUBRIK_SHALAT","poin":40}`
+	recQ2 := httptest.NewRecorder()
+	reqQ2 := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/panel/exams/%d/questions", exOut.ID), strings.NewReader(q2Body))
+	reqQ2.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recQ2, reqQ2)
+	if recQ2.Code != http.StatusCreated {
+		t.Fatalf("create Esai question failed: %d %s", recQ2.Code, recQ2.Body.String())
+	}
+	var q2Out struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(recQ2.Body.Bytes(), &q2Out)
+
+	// 6. SANTRI01 old PIN fails; new reset PIN logs in cleanly to AH2026
+	if oldPIN != resetOut.PIN {
+		recOld := env.loginStudentDevice(t, "SANTRI01", oldPIN, "AH2026", "hp-santri-1")
+		if recOld.Code != http.StatusUnauthorized {
+			t.Fatalf("old PIN should fail after reset, got %d", recOld.Code)
+		}
+	}
+	recLogin := env.loginStudentDevice(t, "SANTRI01", resetOut.PIN, "AH2026", "hp-santri-1")
+	if recLogin.Code != http.StatusOK {
+		t.Fatalf("santri login with new PIN failed: %d %s", recLogin.Code, recLogin.Body.String())
+	}
+	santriCookie := recLogin.Result().Cookies()[0]
+
+	// Start exam -> verify kunci NEVER leaks to student
+	recStart := httptest.NewRecorder()
+	reqStart := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/exams/%d/start", exOut.ID), nil)
+	reqStart.AddCookie(santriCookie)
+	env.handler.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("santri start failed: %d %s", recStart.Code, recStart.Body.String())
+	}
+	if strings.Contains(recStart.Body.String(), "RUBRIK_SHALAT") || strings.Contains(recStart.Body.String(), `"kunci"`) {
+		t.Fatalf("kunci leaked in student /start response!")
+	}
+	var startOut struct {
+		SessionID int64 `json:"session_id"`
+	}
+	_ = json.Unmarshal(recStart.Body.Bytes(), &startOut)
+
+	// Ready -> save PG ('A') & Esai -> Submit (status = menunggu_koreksi, skor = 60)
+	recReady := httptest.NewRecorder()
+	reqReady := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/sessions/%d/ready", startOut.SessionID), nil)
+	reqReady.AddCookie(santriCookie)
+	env.handler.ServeHTTP(recReady, reqReady)
+	if recReady.Code != http.StatusOK {
+		t.Fatalf("ready failed: %d", recReady.Code)
+	}
+
+	subPayload := fmt.Sprintf(`{"answers":[{"question_id":%d,"jawaban":"A","seq":1},{"question_id":%d,"jawaban":"Suci dari hadas dan najis, menutup aurat, menghadap kiblat.","seq":1}]}`, q1Out.ID, q2Out.ID)
+	recSub := httptest.NewRecorder()
+	reqSub := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/sessions/%d/submit", startOut.SessionID), strings.NewReader(subPayload))
+	reqSub.AddCookie(santriCookie)
+	env.handler.ServeHTTP(recSub, reqSub)
+	if recSub.Code != http.StatusOK {
+		t.Fatalf("submit failed: %d %s", recSub.Code, recSub.Body.String())
+	}
+
+	// 7. Live monitor shows SANTRI01 as menunggu_koreksi with 2/2 answered
+	recMon := httptest.NewRecorder()
+	reqMon := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/panel/exams/%d/monitor", exOut.ID), nil)
+	reqMon.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recMon, reqMon)
+	if recMon.Code != http.StatusOK || !strings.Contains(recMon.Body.String(), `"SANTRI01"`) || !strings.Contains(recMon.Body.String(), `"menunggu_koreksi"`) {
+		t.Fatalf("unexpected monitor response: %d %s", recMon.Code, recMon.Body.String())
+	}
+
+	// 8. List essays & grade essay with 35/40 -> total score becomes 95 and status flips to 'selesai'
+	recEss := httptest.NewRecorder()
+	reqEss := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/panel/exams/%d/essays", exOut.ID), nil)
+	reqEss.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recEss, reqEss)
+	if recEss.Code != http.StatusOK || !strings.Contains(recEss.Body.String(), "RUBRIK_SHALAT") {
+		t.Fatalf("unexpected essays list: %d %s", recEss.Code, recEss.Body.String())
+	}
+
+	recGrade := httptest.NewRecorder()
+	reqGrade := httptest.NewRequest(
+		http.MethodPut,
+		fmt.Sprintf("/api/panel/sessions/%d/answers/%d/grade", startOut.SessionID, q2Out.ID),
+		strings.NewReader(`{"nilai_manual":35,"catatan_koreksi":"Lengkap dan jelas"}`),
+	)
+	reqGrade.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recGrade, reqGrade)
+	if recGrade.Code != http.StatusOK {
+		t.Fatalf("grade essay failed: %d %s", recGrade.Code, recGrade.Body.String())
+	}
+	var gradeOut struct {
+		SessionSkor   float64 `json:"session_skor"`
+		SessionStatus string  `json:"session_status"`
+	}
+	_ = json.Unmarshal(recGrade.Body.Bytes(), &gradeOut)
+	if gradeOut.SessionSkor != 95 || gradeOut.SessionStatus != "selesai" {
+		t.Fatalf("expected skor=95 & status=selesai after essay grading, got %+v", gradeOut)
+	}
+
+	// 9. Export CSV contains BOM + SANTRI01 + 95.00 + selesai
+	recCSV := httptest.NewRecorder()
+	reqCSV := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/panel/exams/%d/results.csv", exOut.ID), nil)
+	reqCSV.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recCSV, reqCSV)
+	if recCSV.Code != http.StatusOK || !strings.Contains(recCSV.Body.String(), "SANTRI01,Ahmad Fauzi,selesai,2,2,95.00") {
+		t.Fatalf("unexpected CSV export: %d %q", recCSV.Code, recCSV.Body.String())
+	}
+}

@@ -70,3 +70,11 @@ Pembaruan terakhir: 2026-12-13 (selesai Iterasi 3b). Semua klaim di bawah mengac
 | Render HTML tersanitasi + rumus TeX `\(...\)`/`\[...\]` offline (KaTeX) + lightbox gambar + pengatur ukuran teks `A-/A/A+` + fallback aman tipe soal tak dikenal | SELESAI | `web/src/lib/mathHtml.ts`, `web/src/components/MathContent.tsx`, `web/src/components/ExamWorkspace.tsx` |
 | Antrean jawaban lokal ber-`seq` di `localStorage`, retry+backoff, heartbeat 25 dtk, dan dialog login ulang tanpa membuang antrean saat `401 session_replaced`/`session_released` | SELESAI | `web/src/lib/answerQueue.ts`, `web/src/lib/api.ts`, `web/src/components/ExamWorkspace.tsx` |
 | Pra-kompres `.gz` aset build & embed ke satu binary `cat-server.exe` tanpa CGO | SELESAI | `web/vite.config.ts`, `internal/web/handler_test.go`, `bin/cat-server.exe` |
+
+## Panel Admin, Guru & Proktor (`/panel` + `/api/panel/*`)
+
+| Butir | Status | Bukti |
+| --- | --- | --- |
+| Backend API Panel (`internal/store/panel.go`, `internal/httpapi/panel.go`): overview, CRUD user/staf, impor massal santri + reset PIN, CRUD ujian & bank soal (sanitasi HTML + isolasi `kunci`), upload media, monitoring proktor live, koreksi manual esai + hitung ulang skor otomatis, ekspor CSV Excel UTF-8 BOM | SELESAI | `internal/store/panel.go`, `internal/httpapi/panel.go`, `TestPanelEndToEnd_UsersExamsQuestionsMediaGradingAndExport` |
+| SPA Panel responsif Desktop & Mobile (`web/panel/index.html`, `web/src/panel/*`): Ruang Proktor, Ujian & Bank Soal (pratinjau KaTeX + upload gambar), Santri & Cetak Kartu Ujian (`@media print`), Koreksi Esai & Rekap Nilai, Sistem/LAN/QR/Gladi/Backup | SELESAI | `web/src/panel/`, `web/vite.config.ts`, `internal/web/dist/panel/index.html` |
+| Identitas & logo offline Pondok Pesantren Ainul Huda (tertanam di binary, tanpa internet) | SELESAI | `web/public/logo.png`, `web/public/favicon.png`, `internal/httpapi/setup.go`, `internal/httpapi/gladi.html` |

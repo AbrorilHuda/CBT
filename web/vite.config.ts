@@ -57,6 +57,10 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
     rollupOptions: {
+      input: {
+        main: path.resolve(__dirname, 'index.html'),
+        panel: path.resolve(__dirname, 'panel/index.html'),
+      },
       output: {
         manualChunks: {
           katex: ['katex'],
