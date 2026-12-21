@@ -324,11 +324,13 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                         {formatExamWindow(ex.mulai, ex.selesai)}
                       </td>
                       <td>
-                        <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, marginRight: 6 }}>
-                          {ex.token}
-                        </span>
+                        {ex.token ? (
+                          <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, marginRight: 6 }}>
+                            {ex.token}
+                          </span>
+                        ) : null}
                         <span className={`badge ${ex.token_active ? 'badge-ok' : ''}`}>
-                          {ex.token_active ? 'Buka' : 'Tutup'}
+                          {ex.token_active ? 'Pintu Buka' : 'Pintu Tutup'}
                         </span>
                       </td>
                       <td>
@@ -487,16 +489,18 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                     required
                   />
                 </div>
-                <div className="field">
-                  <label>Token Ujian (kosong = acak otomatis)</label>
-                  <input
-                    className="input input-code"
-                    value={exToken}
-                    onChange={(e) => setExToken(e.target.value.toUpperCase())}
-                    placeholder="Otomatis 6 huruf"
-                    maxLength={12}
-                  />
-                </div>
+                {isAdmin && (
+                  <div className="field">
+                    <label>Token Ujian (kosong = acak otomatis)</label>
+                    <input
+                      className="input input-code"
+                      value={exToken}
+                      onChange={(e) => setExToken(e.target.value.toUpperCase())}
+                      placeholder="Otomatis 6 huruf"
+                      maxLength={12}
+                    />
+                  </div>
+                )}
               </div>
 
               <div className="form-grid-2">
@@ -522,14 +526,16 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                 </div>
               </div>
 
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.9rem', fontWeight: 600 }}>
-                <input
-                  type="checkbox"
-                  checked={exTokenActive}
-                  onChange={(e) => setExTokenActive(e.target.checked)}
-                />
-                Langsung buka pintu token (santri bisa segera login)
-              </label>
+              {isAdmin && (
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.9rem', fontWeight: 600 }}>
+                  <input
+                    type="checkbox"
+                    checked={exTokenActive}
+                    onChange={(e) => setExTokenActive(e.target.checked)}
+                  />
+                  Langsung buka pintu token (santri bisa segera login)
+                </label>
+              )}
 
               <div className="field">
                 <label>Aturan &amp; Petunjuk Ujian (boleh HTML sederhana)</label>

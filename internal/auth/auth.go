@@ -225,7 +225,7 @@ func (s *Service) LoginAdmin(ctx context.Context, nis, password, deviceID, userA
 		}
 		return nil, err
 	}
-	if !IsProktorOrAdmin(user.Role) {
+	if !IsPanelStaff(user.Role) {
 		return nil, ErrInvalidCredentials
 	}
 	if !user.PasswordHash.Valid || !CheckPassword(user.PasswordHash.String, password) {
@@ -302,8 +302,19 @@ func (s *Service) SetExamTokenActive(ctx context.Context, examID int64, active b
 	return s.store.SetExamTokenActive(ctx, examID, active, newToken)
 }
 
-func IsProktorOrAdmin(role string) bool {
+// IsPanelStaff returns true for any non-student staff role allowed to log in to /panel.
+func IsPanelStaff(role string) bool {
 	return role == "admin" || role == "guru" || role == "proktor"
+}
+
+// IsProktorOrAdmin returns true for roles allowed to supervise exams, manage student PINs/sessions, and run gladi.
+func IsProktorOrAdmin(role string) bool {
+	return role == "admin" || role == "proktor"
+}
+
+// IsGuruOrAdmin returns true for roles allowed to author exams/questions, view answer keys, and grade essays.
+func IsGuruOrAdmin(role string) bool {
+	return role == "admin" || role == "guru"
 }
 
 func truncateStr(s string, max int) string {

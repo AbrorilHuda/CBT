@@ -10,13 +10,24 @@ import { UsersTab } from './UsersTab';
 
 type PanelTab = 'monitor' | 'exams' | 'users' | 'grading' | 'system';
 
-const NAV_ITEMS: { id: PanelTab; label: string }[] = [
-  { id: 'monitor', label: 'Ruang Proktor' },
-  { id: 'exams', label: 'Ujian & Bank Soal' },
-  { id: 'users', label: 'Santri & Kartu PIN' },
-  { id: 'grading', label: 'Koreksi Esai & Nilai' },
-  { id: 'system', label: 'Sistem & Backup' },
+const ALL_NAV_ITEMS: { id: PanelTab; label: string; roles: string[] }[] = [
+  { id: 'monitor', label: 'Ruang Proktor', roles: ['admin', 'proktor'] },
+  { id: 'exams', label: 'Ujian & Bank Soal', roles: ['admin', 'guru'] },
+  { id: 'users', label: 'Santri & Kartu PIN', roles: ['admin', 'proktor'] },
+  { id: 'grading', label: 'Koreksi Esai & Nilai', roles: ['admin', 'guru'] },
+  { id: 'system', label: 'Sistem & Gladi', roles: ['admin', 'proktor'] },
 ];
+
+function navItemsForRole(role: string) {
+  return ALL_NAV_ITEMS.filter((item) => item.roles.includes(role)).map((item) =>
+    item.id === 'system' && role === 'admin' ? { ...item, label: 'Sistem & Backup' } : item,
+  );
+}
+
+function defaultTabForRole(role: string): PanelTab {
+  if (role === 'guru') return 'exams';
+  return 'monitor';
+}
 
 export function PanelApp() {
   const [booting, setBooting] = useState(true);
@@ -47,6 +58,7 @@ export function PanelApp() {
       const me = await panelApi.getMe();
       if (me.user && me.user.role !== 'murid') {
         setUser(me.user);
+        setTab(defaultTabForRole(me.user.role));
         await loadWorkspaceData();
       } else {
         setUser(null);
@@ -87,12 +99,15 @@ export function PanelApp() {
       <PanelLoginView
         onSuccess={(u) => {
           setUser(u);
+          setTab(defaultTabForRole(u.role));
           void loadWorkspaceData();
         }}
       />
     );
   }
 
+  const navItems = navItemsForRole(user.role);
+  const activeTab: PanelTab = navItems.some((n) => n.id === tab) ? tab : defaultTabForRole(user.role);
   const pendingGrading = overview?.stats.needs_grading_sessions ?? 0;
 
   return (
@@ -109,11 +124,11 @@ export function PanelApp() {
           </div>
 
           <nav className="panel-nav">
-            {NAV_ITEMS.map((item) => (
+            {navItems.map((item) => (
               <button
                 key={item.id}
                 type="button"
-                className={`panel-nav-btn ${tab === item.id ? 'is-active' : ''}`}
+                className={`panel-nav-btn ${activeTab === item.id ? 'is-active' : ''}`}
                 onClick={() => setTab(item.id)}
               >
                 <span>{item.label}</span>
@@ -173,11 +188,11 @@ export function PanelApp() {
         </div>
 
         <nav className="panel-mobile-tabs" aria-label="Menu mobile">
-          {NAV_ITEMS.map((item) => (
+          {navItems.map((item) => (
             <button
               key={item.id}
               type="button"
-              className={`panel-tab-pill ${tab === item.id ? 'is-active' : ''}`}
+              className={`panel-tab-pill ${activeTab === item.id ? 'is-active' : ''}`}
               onClick={() => setTab(item.id)}
             >
               {item.label}
@@ -189,7 +204,7 @@ export function PanelApp() {
 
       {/* Main Content */}
       <main className="panel-main">
-        {tab === 'monitor' && (
+        {activeTab === 'monitor' && (
           <MonitorTab
             exams={exams}
             overview={overview}
@@ -199,7 +214,7 @@ export function PanelApp() {
           />
         )}
 
-        {tab === 'exams' && (
+        {activeTab === 'exams' && (
           <ExamsTab
             exams={exams}
             isAdmin={user.role === 'admin'}
@@ -207,11 +222,11 @@ export function PanelApp() {
           />
         )}
 
-        {tab === 'users' && (
+        {activeTab === 'users' && (
           <UsersTab currentUser={user} onRefreshOverview={loadWorkspaceData} />
         )}
 
-        {tab === 'grading' && (
+        {activeTab === 'grading' && (
           <GradingTab
             exams={exams}
             selectedExamId={selectedExamId}
@@ -220,7 +235,7 @@ export function PanelApp() {
           />
         )}
 
-        {tab === 'system' && (
+        {activeTab === 'system' && (
           <SystemTab
             isAdmin={user.role === 'admin'}
             overview={overview}

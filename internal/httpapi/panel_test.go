@@ -258,3 +258,109 @@ func TestPanelEndToEnd_UsersExamsQuestionsMediaGradingAndExport(t *testing.T) {
 		t.Fatalf("unexpected CSV export: %d %q", recCSV.Code, recCSV.Body.String())
 	}
 }
+
+func TestPanelRBAC_StrictSeparationAdminGuruProktor(t *testing.T) {
+	env := setupTestEnv(t)
+	adminCookie := env.loginAdmin(t)
+
+	// Create guru and proktor staff accounts via admin API
+	createStaff := func(nis, nama, role, pw string) *http.Cookie {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		body := fmt.Sprintf(`{"nis":%q,"nama":%q,"role":%q,"password":%q}`, nis, nama, role, pw)
+		req := httptest.NewRequest(http.MethodPost, "/api/panel/users", strings.NewReader(body))
+		req.AddCookie(adminCookie)
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create staff %s failed: %d %s", role, rec.Code, rec.Body.String())
+		}
+		recLog := httptest.NewRecorder()
+		reqLog := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(fmt.Sprintf(`{"nis":%q,"password":%q,"device_id":"panel-%s"}`, nis, pw, role)))
+		env.handler.ServeHTTP(recLog, reqLog)
+		if recLog.Code != http.StatusOK {
+			t.Fatalf("login staff %s failed: %d %s", role, recLog.Code, recLog.Body.String())
+		}
+		return recLog.Result().Cookies()[0]
+	}
+
+	guruCookie := createStaff("guru_ah", "Ustadz Guru", "guru", "guruPass123!")
+	proktorCookie := createStaff("proktor_ah", "Ustadz Proktor", "proktor", "proktorPass123!")
+
+	call := func(cookie *http.Cookie, method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		var rdr *strings.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		var req *http.Request
+		if rdr != nil {
+			req = httptest.NewRequest(method, path, rdr)
+		} else {
+			req = httptest.NewRequest(method, path, nil)
+		}
+		req.AddCookie(cookie)
+		env.handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// --- GURU allowed: questions (with kunci), essays, results, list exams (token hidden) ---
+	if r := call(guruCookie, http.MethodGet, "/api/panel/exams/1/questions", ""); r.Code != http.StatusOK {
+		t.Fatalf("guru should access questions, got %d", r.Code)
+	}
+	if r := call(guruCookie, http.MethodGet, "/api/panel/exams/1/essays", ""); r.Code != http.StatusOK {
+		t.Fatalf("guru should access essays, got %d", r.Code)
+	}
+	if r := call(guruCookie, http.MethodGet, "/api/panel/exams/1/results.csv", ""); r.Code != http.StatusOK {
+		t.Fatalf("guru should export results csv, got %d", r.Code)
+	}
+	if r := call(guruCookie, http.MethodGet, "/api/panel/exams", ""); r.Code != http.StatusOK || strings.Contains(r.Body.String(), env.token) {
+		t.Fatalf("guru exam list should succeed and hide token, got %d %s", r.Code, r.Body.String())
+	}
+
+	// --- GURU forbidden: monitor, token toggle, release, student list, gladi config, backup, delete exam ---
+	guruForbidden := [][2]string{
+		{http.MethodGet, "/api/panel/exams/1/monitor"},
+		{http.MethodPost, "/api/proktor/exams/1/token"},
+		{http.MethodPost, "/api/proktor/users/2/release"},
+		{http.MethodGet, "/api/panel/users"},
+		{http.MethodPost, "/api/proktor/gladi/config"},
+		{http.MethodPost, "/api/admin/backup"},
+		{http.MethodDelete, "/api/panel/exams/1"},
+	}
+	for _, tc := range guruForbidden {
+		if r := call(guruCookie, tc[0], tc[1], `{}`); r.Code != http.StatusForbidden {
+			t.Fatalf("guru MUST get 403 on %s %s, got %d %s", tc[0], tc[1], r.Code, r.Body.String())
+		}
+	}
+
+	// --- PROKTOR allowed: monitor, token toggle, release, student list, gladi config ---
+	if r := call(proktorCookie, http.MethodGet, "/api/panel/exams/1/monitor", ""); r.Code != http.StatusOK {
+		t.Fatalf("proktor should access monitor, got %d", r.Code)
+	}
+	if r := call(proktorCookie, http.MethodPost, "/api/proktor/exams/1/token", `{"active":true}`); r.Code != http.StatusOK {
+		t.Fatalf("proktor should toggle token, got %d", r.Code)
+	}
+	if r := call(proktorCookie, http.MethodGet, "/api/panel/users?role=murid", ""); r.Code != http.StatusOK {
+		t.Fatalf("proktor should list students, got %d", r.Code)
+	}
+	if r := call(proktorCookie, http.MethodPost, "/api/proktor/gladi/config", `{"enabled":false,"exam_id":1}`); r.Code != http.StatusOK {
+		t.Fatalf("proktor should toggle gladi, got %d", r.Code)
+	}
+
+	// --- PROKTOR forbidden: questions/kunci, create question, essays, results, staff list, backup, delete user ---
+	proktorForbidden := [][2]string{
+		{http.MethodGet, "/api/panel/exams/1/questions"},
+		{http.MethodPost, "/api/panel/exams/1/questions"},
+		{http.MethodGet, "/api/panel/exams/1/essays"},
+		{http.MethodGet, "/api/panel/exams/1/results"},
+		{http.MethodGet, "/api/panel/exams/1/results.csv"},
+		{http.MethodGet, "/api/panel/users?role=staff"},
+		{http.MethodPost, "/api/admin/backup"},
+		{http.MethodDelete, "/api/panel/users/2"},
+	}
+	for _, tc := range proktorForbidden {
+		if r := call(proktorCookie, tc[0], tc[1], `{}`); r.Code != http.StatusForbidden {
+			t.Fatalf("proktor MUST get 403 on %s %s, got %d %s", tc[0], tc[1], r.Code, r.Body.String())
+		}
+	}
+}

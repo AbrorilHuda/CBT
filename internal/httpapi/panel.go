@@ -24,41 +24,48 @@ import (
 const maxPanelMediaBytes = 2 << 20 // 2 MB max uploaded image per file
 
 func (s *Server) registerPanelRoutes() {
+	staff := func(name string, fn http.HandlerFunc) http.Handler {
+		return s.instrument(name, s.requireAdminCIDR(s.requirePanelStaff(fn)))
+	}
 	proktor := func(name string, fn http.HandlerFunc) http.Handler {
 		return s.instrument(name, s.requireAdminCIDR(s.requireProktor(fn)))
+	}
+	guru := func(name string, fn http.HandlerFunc) http.Handler {
+		return s.instrument(name, s.requireAdminCIDR(s.requireGuruOrAdmin(fn)))
 	}
 	adminOnly := func(name string, fn http.HandlerFunc) http.Handler {
 		return s.instrument(name, s.requireAdminCIDR(s.requireAdmin(fn)))
 	}
 
-	s.mux.Handle("GET /api/panel/overview", proktor("panel_overview", s.handlePanelOverview))
+	// Shared panel metadata (admin, guru, proktor)
+	s.mux.Handle("GET /api/panel/overview", staff("panel_overview", s.handlePanelOverview))
+	s.mux.Handle("GET /api/panel/exams", staff("panel_exams_list", s.handlePanelListExams))
 
-	// Users (Students & Staff)
+	// Student & PIN management (admin & proktor; staff creation & deletion are admin only)
 	s.mux.Handle("GET /api/panel/users", proktor("panel_users_list", s.handlePanelListUsers))
 	s.mux.Handle("POST /api/panel/users", proktor("panel_users_create", s.handlePanelCreateUser))
 	s.mux.Handle("POST /api/panel/users/import", proktor("panel_users_import", s.handlePanelImportStudents))
 	s.mux.Handle("POST /api/panel/users/{id}/reset-pin", proktor("panel_users_reset_pin", s.handlePanelResetStudentPIN))
 	s.mux.Handle("DELETE /api/panel/users/{id}", adminOnly("panel_users_delete", s.handlePanelDeleteUser))
 
-	// Exams & Live Monitor
-	s.mux.Handle("GET /api/panel/exams", proktor("panel_exams_list", s.handlePanelListExams))
-	s.mux.Handle("POST /api/panel/exams", proktor("panel_exams_create", s.handlePanelCreateExam))
-	s.mux.Handle("PUT /api/panel/exams/{id}", proktor("panel_exams_update", s.handlePanelUpdateExam))
-	s.mux.Handle("DELETE /api/panel/exams/{id}", adminOnly("panel_exams_delete", s.handlePanelDeleteExam))
+	// Live Proctor Monitor (admin & proktor)
 	s.mux.Handle("GET /api/panel/exams/{id}/monitor", proktor("panel_exams_monitor", s.handlePanelExamMonitor))
 
-	// Questions & Media Upload
-	s.mux.Handle("GET /api/panel/exams/{id}/questions", proktor("panel_questions_list", s.handlePanelListQuestions))
-	s.mux.Handle("POST /api/panel/exams/{id}/questions", proktor("panel_questions_create", s.handlePanelCreateQuestion))
-	s.mux.Handle("PUT /api/panel/questions/{id}", proktor("panel_questions_update", s.handlePanelUpdateQuestion))
-	s.mux.Handle("DELETE /api/panel/questions/{id}", proktor("panel_questions_delete", s.handlePanelDeleteQuestion))
-	s.mux.Handle("POST /api/panel/media", proktor("panel_media_upload", s.handlePanelUploadMedia))
+	// Exam authoring, Question Bank (contains answer keys), & Media Upload (admin & guru)
+	s.mux.Handle("POST /api/panel/exams", guru("panel_exams_create", s.handlePanelCreateExam))
+	s.mux.Handle("PUT /api/panel/exams/{id}", guru("panel_exams_update", s.handlePanelUpdateExam))
+	s.mux.Handle("DELETE /api/panel/exams/{id}", adminOnly("panel_exams_delete", s.handlePanelDeleteExam))
+	s.mux.Handle("GET /api/panel/exams/{id}/questions", guru("panel_questions_list", s.handlePanelListQuestions))
+	s.mux.Handle("POST /api/panel/exams/{id}/questions", guru("panel_questions_create", s.handlePanelCreateQuestion))
+	s.mux.Handle("PUT /api/panel/questions/{id}", guru("panel_questions_update", s.handlePanelUpdateQuestion))
+	s.mux.Handle("DELETE /api/panel/questions/{id}", guru("panel_questions_delete", s.handlePanelDeleteQuestion))
+	s.mux.Handle("POST /api/panel/media", guru("panel_media_upload", s.handlePanelUploadMedia))
 
-	// Manual Essay Grading & Results Export
-	s.mux.Handle("GET /api/panel/exams/{id}/essays", proktor("panel_essays_list", s.handlePanelListEssays))
-	s.mux.Handle("PUT /api/panel/sessions/{sessionId}/answers/{questionId}/grade", proktor("panel_essay_grade", s.handlePanelGradeEssay))
-	s.mux.Handle("GET /api/panel/exams/{id}/results", proktor("panel_results_list", s.handlePanelExamResults))
-	s.mux.Handle("GET /api/panel/exams/{id}/results.csv", proktor("panel_results_csv", s.handlePanelExamResultsCSV))
+	// Manual Essay Grading & Results Export (admin & guru)
+	s.mux.Handle("GET /api/panel/exams/{id}/essays", guru("panel_essays_list", s.handlePanelListEssays))
+	s.mux.Handle("PUT /api/panel/sessions/{sessionId}/answers/{questionId}/grade", guru("panel_essay_grade", s.handlePanelGradeEssay))
+	s.mux.Handle("GET /api/panel/exams/{id}/results", guru("panel_results_list", s.handlePanelExamResults))
+	s.mux.Handle("GET /api/panel/exams/{id}/results.csv", guru("panel_results_csv", s.handlePanelExamResultsCSV))
 }
 
 func (s *Server) handlePanelOverview(w http.ResponseWriter, r *http.Request) {
@@ -88,7 +95,15 @@ func (s *Server) handlePanelOverview(w http.ResponseWriter, r *http.Request) {
 // --- Users ---
 
 func (s *Server) handlePanelListUsers(w http.ResponseWriter, r *http.Request) {
-	role := r.URL.Query().Get("role")
+	actor := userFromContext(r.Context())
+	role := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("role")))
+	if actor == nil || actor.Role != "admin" {
+		if role != "" && role != "murid" {
+			writeErrorCode(w, http.StatusForbidden, "forbidden", "hanya admin yang dapat melihat daftar akun staf")
+			return
+		}
+		role = "murid"
+	}
 	q := r.URL.Query().Get("q")
 	users, err := s.store.ListUsers(r.Context(), role, q)
 	if err != nil {
@@ -288,11 +303,18 @@ func (s *Server) handlePanelDeleteUser(w http.ResponseWriter, r *http.Request) {
 // --- Exams ---
 
 func (s *Server) handlePanelListExams(w http.ResponseWriter, r *http.Request) {
+	actor := userFromContext(r.Context())
 	exams, err := s.store.ListPanelExams(r.Context())
 	if err != nil {
 		s.logger.Error("panel list exams failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
+	}
+	// Hide exam gate token from guru role (only admin/proktor control the exam token gate)
+	if actor != nil && actor.Role == "guru" {
+		for i := range exams {
+			exams[i].Token = ""
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"exams": exams})
 }
@@ -308,12 +330,18 @@ type panelExamReq struct {
 }
 
 func (s *Server) handlePanelCreateExam(w http.ResponseWriter, r *http.Request) {
+	actor := userFromContext(r.Context())
 	var req panelExamReq
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
 	req.Judul = strings.TrimSpace(req.Judul)
+	// Guru cannot open/set the proctor token gate directly; server generates a closed token until proktor/admin opens it.
+	if actor != nil && actor.Role == "guru" {
+		req.Token = ""
+		req.TokenActive = false
+	}
 	req.Token = strings.ToUpper(strings.TrimSpace(req.Token))
 	if req.Token == "" {
 		tok, err := auth.GenerateUnambiguousCode(6)
@@ -361,6 +389,7 @@ func (s *Server) handlePanelCreateExam(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePanelUpdateExam(w http.ResponseWriter, r *http.Request) {
+	actor := userFromContext(r.Context())
 	examID, ok := pathID(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid exam id")
@@ -370,6 +399,20 @@ func (s *Server) handlePanelUpdateExam(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
+	}
+	if actor != nil && actor.Role == "guru" {
+		// Preserve existing proctor token and active state when guru edits exam metadata/rules
+		cur, err := s.store.GetExamByID(r.Context(), examID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "ujian tidak ditemukan")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		req.Token = cur.Token
+		req.TokenActive = cur.TokenActive
 	}
 	ex, err := s.store.UpdateExam(r.Context(), store.Exam{
 		ID:          examID,
