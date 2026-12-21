@@ -204,6 +204,7 @@ export interface RestoreResponse {
 }
 
 export const panelApi = {
+  getSetupStatus: () => panelFetch<{ needs_setup: boolean }>('/api/setup/status'),
   getMe: () => panelFetch<MeResponse>('/api/me'),
   loginStaff: (nis: string, password: string) =>
     panelFetch<{ user: UserSummary }>('/api/login', {

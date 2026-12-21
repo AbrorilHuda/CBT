@@ -16,6 +16,8 @@ interface MonitorTabProps {
   selectedExamId: number | null;
   onSelectExam: (id: number) => void;
   onRefreshAll: () => Promise<void>;
+  canManageExams?: boolean;
+  onNavigateTab?: (tab: 'exams' | 'users') => void;
 }
 
 const UNAMBIGUOUS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -75,6 +77,8 @@ export function MonitorTab({
   selectedExamId,
   onSelectExam,
   onRefreshAll,
+  canManageExams,
+  onNavigateTab,
 }: MonitorTabProps) {
   const [monitor, setMonitor] = useState<MonitorResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -477,12 +481,55 @@ export function MonitorTab({
       )}
 
       {exams.length === 0 ? (
-        <div className="panel-card">
-          <div className="alert alert-info">
-            <span className="alert-title">Belum Ada Ujian</span>
-            <span>
-              Silakan buka tab <strong>Ujian &amp; Bank Soal</strong> untuk membuat ujian pertama.
-            </span>
+        <div className="panel-card panel-empty-onboarding">
+          <div className="onboarding-head">
+            <span className="badge badge-accent">Siap Digunakan</span>
+            <h2>Mulai Persiapan Ujian Pertama Anda</h2>
+            <p>
+              Server lokal sudah aktif. Ikuti dua langkah singkat di bawah ini sebelum membuka ruang ujian untuk santri.
+            </p>
+          </div>
+          <div className="onboarding-steps-grid">
+            <div className="onboarding-step-card">
+              <span className="onboarding-step-num">1</span>
+              <div className="onboarding-step-body">
+                <strong>Siapkan Daftar Santri &amp; Kartu PIN</strong>
+                <p>
+                  Impor daftar santri dari Excel/CSV, bagi ke Sesi 1 / Sesi 2 secara otomatis, lalu cetak kartu ujian.
+                </p>
+                {onNavigateTab && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => onNavigateTab('users')}
+                  >
+                    Buka Santri &amp; Kartu PIN →
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="onboarding-step-card">
+              <span className="onboarding-step-num">2</span>
+              <div className="onboarding-step-body">
+                <strong>Buat Ujian &amp; Bank Soal</strong>
+                <p>
+                  Atur durasi, jadwal sesi 24 jam, pengawasan anti-curang, dan isi soal Pilihan Ganda maupun Esai.
+                </p>
+                {canManageExams && onNavigateTab ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => onNavigateTab('exams')}
+                  >
+                    + Buat Ujian Pertama
+                  </button>
+                ) : (
+                  <span style={{ fontSize: '0.82rem', color: 'var(--ink-muted)' }}>
+                    Minta Admin atau Guru membuat jadwal ujian terlebih dahulu.
+                  </span>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       ) : (

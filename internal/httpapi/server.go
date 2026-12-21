@@ -168,6 +168,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/admin/backups/{filename}/restore", s.instrument("admin_backup_restore", s.requireAdminCIDR(s.requireAdmin(http.HandlerFunc(s.handleAdminRestoreBackup)))))
 	s.mux.Handle("POST /api/admin/restore/upload", s.instrument("admin_restore_upload", s.requireAdminCIDR(s.requireAdmin(http.HandlerFunc(s.handleAdminRestoreUpload)))))
 	s.mux.Handle("GET /setup", s.instrument("setup_page", s.requireAdminCIDR(http.HandlerFunc(s.handleSetupPage))))
+	s.mux.Handle("GET /api/setup/status", s.instrument("setup_status", s.requireAdminCIDR(http.HandlerFunc(s.handleSetupStatus))))
 	s.mux.Handle("POST /api/setup", s.instrument("setup_create", s.requireAdminCIDR(http.HandlerFunc(s.handleSetupCreateAdmin))))
 	s.registerPanelRoutes()
 	s.registerGladiRoutes()
