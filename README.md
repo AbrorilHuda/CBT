@@ -1,6 +1,6 @@
 # CAT Ainul Huda (CAT-AIDA) `v0.5.0-beta`
 
-> **Status: BETA TEST** — Versi ini siap dipasang untuk uji coba lapangan / gladi sebelum dipakai ujian resmi. Baca daftar fitur, batasan beta, dan checklist pengujian di **[RELEASE_NOTES.md](RELEASE_NOTES.md)**.
+> **Status: BETA TEST** — Versi ini siap dipasang untuk uji coba lapangan / gladi sebelum dipakai ujian resmi. Baca daftar fitur, batasan beta, dan checklist pengujian di **[RELEASE_NOTES.md](https://github.com/AbrorilHuda/CBT/releases/tag/cat.beta-test.v.1.0)**.
 
 **CAT Ainul Huda** adalah sistem **Ujian Berbasis Komputer (Computer Assisted Test)** untuk **Pondok Pesantren Ainul Huda** yang berjalan **100% offline** di jaringan lokal/WiFi sekolah menggunakan **satu laptop Windows** sebagai server — tanpa internet, tanpa XAMPP, tanpa Docker, tanpa Redis, dan tanpa layanan eksternal.
 
