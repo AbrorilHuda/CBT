@@ -1,4 +1,6 @@
-# CAT Ainul Huda (CAT-AIDA)
+# CAT Ainul Huda (CAT-AIDA) `v0.5.0-beta`
+
+> **Status: BETA TEST** — Versi ini siap dipasang untuk uji coba lapangan / gladi sebelum dipakai ujian resmi. Baca daftar fitur, batasan beta, dan checklist pengujian di **[RELEASE_NOTES.md](RELEASE_NOTES.md)**.
 
 **CAT Ainul Huda** adalah sistem **Ujian Berbasis Komputer (Computer Assisted Test)** untuk **Pondok Pesantren Ainul Huda** yang berjalan **100% offline** di jaringan lokal/WiFi sekolah menggunakan **satu laptop Windows** sebagai server — tanpa internet, tanpa XAMPP, tanpa Docker, tanpa Redis, dan tanpa layanan eksternal.
 
@@ -196,6 +198,7 @@ docs/          # Kontrak API OpenAPI 3.1 & audit status
 ## Kapasitas & Dokumentasi Teknis Lanjutan
 
 - **Kapasitas teruji**: sisi server (`Go + SQLite`, `sync=FULL`) terbukti stabil hingga sekitar **300 siswa serentak** pada satu laptop Windows (8 GB RAM, SSD, 2C/4T) pada uji loopback. Kapasitas WiFi/router sekolah dan skala lebih besar **wajib diverifikasi di lokasi** menggunakan **Mode Gladi (`/gladi`)** sehari sebelum ujian.
+- [RELEASE_NOTES.md](RELEASE_NOTES.md) — Catatan rilis **`v0.5.0-beta`**, daftar fitur beta, batasan yang perlu diketahui, dan checklist uji coba lapangan.
 - [PROTOTYPE.md](PROTOTYPE.md) — Catatan teknis arsitektur prototipe, panduan afinitas core uji beban satu laptop, detail `crashcheck`, serta cara memasang CI `-race` di GitHub.
 - [RESULTS.md](RESULTS.md) — Riwayat hasil uji beban (k6, `loadgen`, `crashcheck`) dari Iterasi 1 hingga Iterasi 3b.
 - [docs/openapi.yaml](docs/openapi.yaml) — Spesifikasi kontrak API OpenAPI 3.1.0.
