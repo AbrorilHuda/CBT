@@ -1312,33 +1312,63 @@
 }
 }
 
-/* ---------- Clean Print Mode for Kartu Ujian ---------- */
+/* ---------- Clean Print Mode for Kartu Ujian (Pure White, Ink-Friendly) ---------- */
 @media print {
-  body {
-    background: #fff !important;
+  @page {
+    margin: 10mm;
+  }
+  html,
+  body,
+  #root,
+  #root > div,
+  main,
+  section {
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    background-image: none !important;
+    box-shadow: none !important;
+  }
+  #root > div {
+    display: block !important;
+    min-height: auto !important;
+  }
+  main {
+    max-width: 100% !important;
+    width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
   }
   .no-print,
+  aside,
+  header,
   .panel-sidebar,
   .panel-mobile-top {
     display: none !important;
-  }
-  .panel-layout {
-    display: block !important;
-  }
-  .panel-main {
-    max-width: 100% !important;
-    padding: 0 !important;
   }
   .panel-card {
     border: 0 !important;
     box-shadow: none !important;
     padding: 0 !important;
+    background: #ffffff !important;
   }
   .print-cards-grid {
+    display: grid !important;
     grid-template-columns: repeat(2, 1fr) !important;
     gap: 10px !important;
   }
   .exam-card-ticket {
-    border: 1.5px solid #222 !important;
+    background: #ffffff !important;
+    border: 1.5px solid #222222 !important;
+    box-shadow: none !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+  .exam-card-ticket * {
+    background: transparent !important;
+    background-color: transparent !important;
+  }
+  .exam-card-ticket .ticket-shift-print,
+  .exam-card-ticket .ticket-pin-print {
+    border: 1px solid #444444 !important;
   }
 }
