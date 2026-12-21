@@ -1,31 +1,121 @@
-# CAT Ainul Huda (CAT-AIDA BETA)
+# CAT Ainul Huda (CAT-AIDA)
 
-**CAT Ainul Huda** adalah sistem **Ujian Berbasis Komputer (Computer Assisted Test)** yang dirancang untuk **Pondok Pesantren Ainul Huda** dan berjalan **100% offline** di jaringan lokal/WiFi sekolah menggunakan **satu laptop Windows** sebagai server — tanpa internet, tanpa Docker, tanpa Redis, dan tanpa layanan eksternal.
+**CAT Ainul Huda** adalah sistem **Ujian Berbasis Komputer (Computer Assisted Test)** untuk **Pondok Pesantren Ainul Huda** yang berjalan **100% offline** di jaringan lokal/WiFi sekolah menggunakan **satu laptop Windows** sebagai server — tanpa internet, tanpa XAMPP, tanpa Docker, tanpa Redis, dan tanpa layanan eksternal.
 
-Seluruh aplikasi (server Go, database SQLite tertanam, aplikasi ujian santri, panel admin/guru/proktor, rumus matematika KaTeX, font lokal, logo Ainul Huda, serta Mode Gladi) dikemas ke dalam **satu berkas executable (`cat-server.exe`)**.
+Seluruh aplikasi (server Go, database SQLite tertanam, aplikasi ujian santri, panel admin/guru/proktor, editor soal visual, sistem anti-curang, rumus matematika KaTeX, font lokal, logo Ainul Huda, serta Mode Gladi) dikemas ke dalam **satu file executable siap pakai: `cat-server.exe` (~14 MB)**.
+
+---
+
+## Pratinjau Aplikasi
+
+| 1. Setup Awal Admin (`/setup`) | 2. Login Panel Pengelola (`/panel`) |
+| :---: | :---: |
+| ![Wizard Setup Awal CAT](image-docs/setup.png) | ![Login Panel Admin dan Proktor](image-docs/login.png) |
+| *Membuat akun Administrator pertama saat instalasi baru (otomatis terkunci setelah selesai).* | *Pintu masuk khusus Admin, Guru, dan Proktor di jaringan pengelola.* |
+
+| 3. Ruang Proktor & Monitoring Live (`/panel`) | 4. Halaman Login Santri (`/`) |
+| :---: | :---: |
+| ![Ruang Proktor dan Monitoring Live](image-docs/dashboard.png) | ![Halaman Masuk Peserta Ujian Santri](image-docs/siswa.png) |
+| *Kontrol token ujian, pemantauan real-time, bunyi lonceng pengawas, log anti-curang, dan buka kunci sesi.* | *Santri masuk lewat HP/laptop memakai NIS, PIN 8 karakter dari Kartu Ujian, dan Token Ujian.* |
+
+---
+
+## Instalasi Langsung (Siap Pakai — Tanpa Coding)
+
+Anda **tidak perlu** menginstal Go, Node.js, database, atau aplikasi pendukung lain. Cukup gunakan 1 file **`cat-server.exe`** (Windows 10/11 64-bit).
+
+### Langkah 1 — Siapkan Folder & Jalankan Aplikasi
+1. Buat satu folder khusus di laptop server, misalnya `D:\CAT-Ainul-Huda\`.
+2. Salin file **`cat-server.exe`** ke dalam folder tersebut.
+3. **Klik ganda (`double-click`) `cat-server.exe`**.
+   - Aplikasi akan otomatis membuat file database `cat.db`, folder `media/`, dan folder `data/backup/`.
+   - Jendela konsol akan menampilkan **alamat IP WiFi laptop** dan **QR Code** untuk peserta.
+   - Jika muncul pop-up **Windows Defender Firewall**, centang **Private networks** lalu klik **Allow access** agar HP/laptop santri di WiFi yang sama bisa mengakses port `8080`.
+
+### Langkah 2 — Buat Akun Admin Pertama (`/setup`)
+Saat pertama kali dijalankan (database masih kosong), browser akan otomatis terbuka ke **`http://localhost:8080/setup`**:
+
+![Wizard Setup Awal CAT](image-docs/setup.png)
+
+1. Isi **Username Admin** (misal `admin`), **Nama Lengkap**, dan **Password** (minimal 8 karakter).
+2. Klik **Buat Akun Admin & Masuk Panel**.
+3. Setelah admin dibuat, halaman `/setup` **otomatis terkunci** demi keamanan.
+
+> **Catatan keamanan:** Sistem tidak lagi menyediakan akun bawaan `admin/admin123`. Jika ingin mereset database ke kondisi kosong dari awal, tutup `cat-server.exe`, hapus file `cat.db` (beserta `cat.db-wal` dan `cat.db-shm` jika ada), lalu jalankan ulang `cat-server.exe` dan buka `http://localhost:8080/setup`.
+
+### Langkah 3 — Masuk Panel Pengelola & Persiapan Ujian (`/panel`)
+Login di **`http://localhost:8080/panel`** memakai akun Admin yang baru dibuat:
+
+![Login Panel Admin dan Proktor](image-docs/login.png)
+
+Setelah masuk ke dashboard, ikuti urutan persiapan berikut:
+
+![Ruang Proktor dan Monitoring Live](image-docs/dashboard.png)
+
+1. **Santri & Kartu PIN** → Tambah atau impor daftar santri dari Excel/CSV → klik **Cetak Kartu Ujian** (otomatis memuat NIS, Nama, dan PIN unik 8 karakter berlogo Ainul Huda).
+2. **Ujian & Bank Soal** → Buat jadwal ujian, atur durasi & **Pengawasan Anti-Curang**, lalu tambah soal Pilihan Ganda / Esai memakai **Editor Visual** (seperti Microsoft Word, tanpa perlu mengetik kode HTML; tersedia tombol tabel, rumus matematika, dan unggah gambar). Anda juga bisa membuat akun khusus **`guru`** atau **`proktor`** di menu **Sistem & Backup / Akun Staf**.
+3. **Ruang Proktor** → Pilih ujian yang akan berlangsung lalu klik **Buka Pintu Token** saat ujian dimulai. Pastikan tombol **🔔 Bunyi Pengawas: NYALA** aktif agar laptop pengawas berbunyi bila ada santri keluar dari tab/aplikasi.
+4. **Sistem & Backup** → Catat alamat LAN (`http://<IP-LAPTOP>:8080/`) atau tampilkan **QR Code (`/qr`)** ke proyektor/papan agar santri bisa langsung membuka halaman ujian dari HP/laptop mereka.
+
+### Langkah 4 — Peserta Masuk dari HP / Laptop (`/`)
+Santri membuka alamat `http://<IP-LAPTOP>:8080/` di browser (Chrome/Safari/Edge), lalu mengisi **NIS**, **PIN 8 Karakter** (sesuai kartu ujian), dan **Token Ujian** yang dibagikan proktor:
+
+![Halaman Masuk Peserta Ujian Santri](image-docs/siswa.png)
+
+---
+
+### Opsi Tambahan untuk Server Produksi
+
+#### A. Pasang sebagai Windows Service (Otomatis Jalan di Background + Auto-Firewall)
+Jika laptop dipakai sebagai server tetap agar tidak tidak sengaja menutup jendela terminal, buka **Command Prompt / PowerShell sebagai Administrator** di folder `cat-server.exe`, lalu jalankan:
+```cmd
+cat-server.exe install -addr :8080 -db data\cat.db -media data\media -log-file data\logs\cat-server.log
+cat-server.exe start
+```
+Keunggulan mode Service: otomatis berjalan di background, **auto-restart** bila crash, otomatis membuka aturan **Windows Firewall** port `8080`, dan menyimpan log berotasi di `data\logs\`.
+
+Untuk menghentikan atau mencopot service:
+```cmd
+cat-server.exe stop
+cat-server.exe uninstall
+```
+
+#### B. Mengizinkan Akses `/panel` dari Laptop Guru / Proktor Lain di WiFi
+Secara default, `/panel` hanya bisa dibuka dari laptop server sendiri (`localhost` + IP laptop server). Jika guru/proktor ingin membuka `/panel` dari laptop lain di WiFi yang sama, tambahkan flag `-admin-cidrs` sesuai subnet jaringan Anda:
+```cmd
+cat-server.exe -addr :8080 -db cat.db -media media -admin-cidrs 127.0.0.1/32,192.168.1.0/24
+```
+
+#### C. Pindah Laptop / Backup & Restore Data
+- **Cara paling aman:** buka tab **Sistem & Backup** di `/panel` → klik **Backup Sekarang** → klik **Unduh** untuk menyimpan file `.db` konsisten (`VACUUM INTO`). Di laptop baru, jalankan `cat-server.exe`, lalu unggah file backup lewat tombol **Restore** (plus salin folder `media/` jika soal memakai gambar).
+- **Jangan** menyalin file `cat.db` secara manual saat `cat-server.exe` masih menyala (mode SQLite WAL). Tutup server terlebih dahulu bila ingin menyalin langsung.
 
 ---
 
 ## Fitur Utama
 
 ### 1. Aplikasi Ujian Murid (`/`) — Responsif Desktop & HP
-- **Login aman per santri**: menggunakan **NIS + PIN unik 8 karakter** (tanpa huruf/angka ambigu `0/O/1/I/l`) + **Token Ujian** yang dikontrol proktor, dilengkapi rate limit anti-brute-force dan proteksi perangkat (`device_id`) agar santri tidak bisa menendang sesi teman.
+- **Login aman per santri**: memakai **NIS + PIN unik 8 karakter** (tanpa huruf/angka ambigu `0/O/1/I/l`) + **Token Ujian** yang dikontrol proktor, dilengkapi rate limit anti-brute-force dan proteksi perangkat (`device_id`) agar santri tidak bisa menendang sesi teman.
 - **Timer adil (`/ready`)**: waktu ujian baru mulai berjalan setelah paket soal dan seluruh gambar selesai diunduh ke HP/laptop santri.
 - **Nyaman di HP maupun Laptop**: pengatur ukuran teks (`A- / A / A+`), navigasi jempol sticky + bottom drawer daftar soal di HP, sidebar navigator + pintasan keyboard (`A–E`, `←/→`) di desktop, tombol **Ragu-ragu**, dan **zoom lightbox** saat gambar diketuk.
 - **Tahan WiFi putus-nyambung**: setiap jawaban langsung tersimpan lokal dengan nomor urut (`seq`) dan otomatis dikirim ulang dengan retry+backoff saat WiFi stabil; bila sesi dilepas proktor, antrean jawaban lokal tetap aman dan tersinkronkan setelah login ulang.
+- **Pengawasan Anti-Curang (dapat diatur per ujian)**:
+  - Deteksi keluar tab/aplikasi & keluar layar penuh (*Fullscreen*) dengan toleransi (*grace period*, default 3 detik) + blokir klik kanan & salin teks soal (kotak jawaban esai tetap normal).
+  - **Alarm suara 100% offline** (Web Audio API) di perangkat santri + dialog peringatan.
+  - **Auto-lock sesi di server** bila melewati batas pelanggaran (default 3x; tetap terkunci walau halaman di-refresh) dan otomatis terbuka kembali begitu proktor menekan **Buka Kunci**.
 - **Konten soal kaya (100% offline)**: mendukung **Pilihan Ganda** & **Esai**, tabel responsif, subskrip/superskrip, gambar di soal maupun pilihan, dan rumus matematika TeX (`\(...\)`, `\[...\]`) dengan **KaTeX offline** (disanitasi ketat di server).
 
 ### 2. Panel Pengelola (`/panel`) — Pemisahan Hak Akses Ketat (RBAC)
-Panel ini hanya bisa diakses dari IP/jaringan yang diizinkan (`-admin-cidrs`, default: laptop server) dan memisahkan peran secara ketat:
+Panel ini diproteksi pembatasan IP (`-admin-cidrs`), cookie `HttpOnly` + `SameSite=Strict`, proteksi CSRF, dan memisahkan 3 peran secara ketat:
 
 | Peran | Hak Akses |
 | --- | --- |
 | **`admin`** | Akses penuh: semua fitur, manajemen akun staf, hapus santri/ujian, serta **Backup, Unduh & Restore Live Database** (`VACUUM INTO`). |
-| **`guru`** | **Ujian & Bank Soal** (buat/edit ujian, tambah/edit/hapus soal PG & Esai dengan pratinjau KaTeX + unggah gambar) serta **Koreksi Manual Esai & Unduh Rekap Nilai Excel (`.csv`)**. Tidak melihat token pintu ujian atau ruang proktor. |
-| **`proktor`** | **Ruang Proktor Live** (buka/tutup/acak Token, monitor progres & status online, 1-klik Release Sesi), **Santri & Kartu PIN** (tambah/impor CSV/Excel, Reset PIN, **Cetak Kartu Ujian** berlogo Ainul Huda), serta **Mode Gladi**. Tidak bisa melihat kunci jawaban atau mengubah nilai. |
+| **`guru`** | **Ujian & Bank Soal** (editor visual ramah awam tanpa HTML, pembuat tabel & rumus KaTeX, unggah gambar, pengaturan anti-curang) serta **Koreksi Manual Esai & Unduh Rekap Nilai Excel (`.csv`)**. Tidak melihat token pintu ujian atau ruang proktor. |
+| **`proktor`** | **Ruang Proktor Live** (buka/tutup/acak Token, monitor santri yang ikut ujian, **lonceng pengawas**, antrean notifikasi anti-curang per santri, **Log Pelanggaran**, 1-klik **Buka Kunci** & **Release Sesi**), **Santri & Kartu PIN** (impor CSV/Excel, Reset PIN, **Cetak Kartu Ujian**), serta **Mode Gladi**. Tidak bisa melihat kunci jawaban atau mengubah nilai. |
 
 ### 3. Mode Gladi (`/gladi` & `/gladi/dashboard`)
-- Simulasi uji coba WiFi & server di lokasi sekolah sehari sebelum ujian dengan HP nyata + QR Code (`/qr`) dan indikator lampu lalu lintas (Hijau / Kuning / Merah).
+- Simulasi uji coba WiFi & server di lokasi sekolah sehari sebelum ujian memakai HP nyata + QR Code (`/qr`) dan indikator lampu lalu lintas (Hijau / Kuning / Merah).
 
 ### 4. Keamanan & Ketahanan Data
 - **SQLite WAL + `synchronous=FULL`** (default) dengan *adaptive group commit* single-writer agar data tahan mati listrik/crash mendadak namun tetap cepat.
@@ -33,42 +123,11 @@ Panel ini hanya bisa diakses dari IP/jaringan yang diizinkan (`-admin-cidrs`, de
 
 ---
 
-## Cara Menjalankan
+## Panduan Developer (Mode Uji Coba & Build dari Source)
 
-### A. Mode Produksi (Hari Ujian Nyata — Tanpa Terminal / Tanpa `cat-seed`)
+### A. Mode Uji Coba / Development (Data Dummy Cepat)
 
-#### Pilihan 1: Klik Ganda Langsung (Paling Mudah)
-1. Siapkan satu folder kerja bersih (misal `D:\CAT-AinulHuda\`), salin `bin\cat-server.exe` ke sana.
-2. **Klik ganda `cat-server.exe`**.
-3. Browser otomatis terbuka ke **`http://localhost:8080/setup`** untuk membuat akun **Admin** pertama (halaman `/setup` otomatis terkunci setelah admin dibuat).
-4. Login di **`http://localhost:8080/panel`**:
-   - Masuk ke **Santri & Kartu PIN** → impor daftar santri dari Excel/CSV → klik **Cetak Kartu Ujian**.
-   - Masuk ke **Ujian & Bank Soal** → buat ujian dan isi soal (atau buat akun `guru` di tab **Akun Staf**).
-   - Masuk ke **Ruang Proktor** → buka pintu **Token Ujian** saat ujian dimulai.
-   - Masuk ke **Sistem & Backup** → tampilkan alamat `http://<IP-LAPTOP>:8080/` atau **QR Code** ke layar agar santri membuka ujian dari HP/laptop mereka.
-
-#### Pilihan 2: Pasang sebagai Windows Service (Disarankan untuk Server Tetap)
-Jalankan Command Prompt / PowerShell sebagai **Administrator**:
-```cmd
-bin\cat-server.exe install -addr :8080 -db data\cat.db -media data\media -log-file data\logs\cat-server.log
-bin\cat-server.exe start
-```
-Server berjalan otomatis di background, auto-restart bila crash, otomatis membuka aturan Windows Firewall port `8080`, dan menyimpan log berotasi ke `data\logs\`. Untuk menghentikan atau mencopot:
-```cmd
-bin\cat-server.exe stop
-bin\cat-server.exe uninstall
-```
-
-> **Akses `/panel` dari laptop guru/proktor lain di LAN:** secara default `/panel` hanya boleh diakses dari laptop server. Tambahkan IP/subnet ruang guru lewat flag `-admin-cidrs`, contoh:
-> ```cmd
-> bin\cat-server.exe -addr :8080 -db data\cat.db -media data\media -admin-cidrs 127.0.0.1/32,192.168.1.0/24
-> ```
-
----
-
-### B. Mode Uji Coba / Development (Data Dummy Cepat)
-
-Gunakan `cat-seed.exe` hanya untuk pengujian lokal (jangan pakai flag `-dev` di produksi):
+Gunakan `cat-seed.exe` hanya untuk pengujian lokal (**jangan** pakai flag `-dev` di produksi):
 ```powershell
 # 1. Buat database uji (20 murid, 12 soal PG+Esai, kartu_ujian.csv, akun dev admin/admin123 & guru1/guru123)
 .\bin\cat-seed.exe -db cat.db -media media -csv kartu_ujian.csv -students 20 -questions 12 -essays 2 -dev -reset
@@ -90,9 +149,7 @@ npm run dev
 .\bin\cat-server.exe -addr :8080 -db cat.db -media media -dev-proxy http://localhost:5173
 ```
 
----
-
-### C. Build dari Source Code (Windows `amd64`, Tanpa CGO)
+### B. Build dari Source Code (Windows `amd64`, Tanpa CGO)
 
 Prasyarat: **Go 1.23+** dan **Node.js 20+**.
 
@@ -123,12 +180,13 @@ cmd/
 internal/
   auth/        # PIN HMAC-SHA256, bcrypt staf, rate limit, proteksi takeover, RBAC
   exam/        # Pengacakan blok wacana, cache paket, sanitasi HTML bluemonday, media_manifest
-  httpapi/     # Handler API murid, panel, proktor, gladi, backup/restore, CSRF & CIDR
+  httpapi/     # Handler API murid, panel, proktor, gladi, anti-curang, backup/restore, CSRF & CIDR
   metrics/     # Histogram latensi sisi server (/debug/stats)
-  store/       # SQLite WAL, adaptive group commit writer, heartbeat memori, backup/restore
+  store/       # SQLite WAL, adaptive group commit writer, heartbeat memori, pelanggaran, backup/restore
   web/         # Embedded SPA (internal/web/dist) + negosiasi .gz & cache immutable
 migrations/    # Skema SQLite append-only yang tertanam di binary
 web/           # Source code frontend React + Vite + TypeScript (/ murid & /panel pengelola)
+image-docs/    # Gambar tangkapan layar pratinjau aplikasi untuk dokumentasi
 loadtest/      # Skrip k6 untuk uji beban
 docs/          # Kontrak API OpenAPI 3.1 & audit status
 ```
