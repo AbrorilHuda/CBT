@@ -74,7 +74,19 @@ export function LoginView({ deviceId, onSuccess }: LoginViewProps) {
       <div className="login-frame">
         <aside className="login-aside" aria-label="Panduan singkat ujian">
           <div>
-            <span className="login-brand-eyebrow">Ujian Berbasis Komputer Offline</span>
+            <div className="brand-lockup-aside">
+              <img
+                src="/logo.png"
+                alt="Logo Ainul Huda"
+                className="brand-logo-aside"
+              />
+              <div>
+                <span className="login-brand-eyebrow" style={{ marginBottom: 2 }}>
+                  Pondok Pesantren Ainul Huda
+                </span>
+                <div className="brand-title-aside">CAT Ainul Huda</div>
+              </div>
+            </div>
             <h1>Siap mengerjakan ujian dengan tenang.</h1>
             <p>
               Sistem berjalan di jaringan sekolah lokal. Setiap jawaban tersimpan otomatis di
@@ -111,8 +123,17 @@ export function LoginView({ deviceId, onSuccess }: LoginViewProps) {
 
         <section className="login-sheet" aria-labelledby="login-heading">
           <div className="login-mobile-header">
-            <span className="login-kicker">CAT Sekolah Offline</span>
-            <h2 id="login-heading">Masuk Peserta Ujian</h2>
+            <div className="brand-lockup-mobile">
+              <img
+                src="/logo.png"
+                alt="Logo Ainul Huda"
+                className="brand-logo-mobile"
+              />
+              <div>
+                <span className="login-kicker">CAT Ainul Huda</span>
+                <h2 id="login-heading">Masuk Peserta Ujian</h2>
+              </div>
+            </div>
             <p className="login-sub">Gunakan data pada kartu ujian dan token dari pengawas.</p>
           </div>
 

@@ -302,6 +302,82 @@ textarea:focus-visible {
   margin-bottom: 10px;
 }
 
+.brand-lockup-aside {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 20px;
+}
+
+.brand-logo-aside {
+  width: 62px;
+  height: 62px;
+  object-fit: contain;
+  flex-shrink: 0;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.22));
+}
+
+.brand-title-aside {
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: #fcfbf8;
+  letter-spacing: -0.01em;
+}
+
+.brand-lockup-mobile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 2px;
+}
+
+.brand-logo-mobile {
+  width: 50px;
+  height: 50px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.topbar-brand-student {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.brand-logo-topbar {
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.header-brand-group {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.brand-logo-header {
+  width: 34px;
+  height: 34px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.receipt-brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.brand-logo-receipt {
+  width: 54px;
+  height: 54px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
 .login-aside h1 {
   margin: 0 0 12px;
   font-size: clamp(1.65rem, 2.4vw, 2.1rem);
@@ -1371,6 +1447,9 @@ textarea:focus-visible {
   }
   .login-aside {
     display: flex;
+  }
+  .brand-logo-mobile {
+    display: none;
   }
   .font-controls {
     display: inline-flex;

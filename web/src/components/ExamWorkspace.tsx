@@ -467,14 +467,17 @@ export function ExamWorkspace({
       {/* Sticky Top Header */}
       <header className="exam-header">
         <div className="exam-header-inner">
-          <div className="header-left">
-            <h1 className="header-title">{startData.judul}</h1>
-            <div className="header-sub">
-              <span>{user.nama}</span>
-              <span>•</span>
-              <span>
-                Terjawab {answeredCount}/{questions.length}
-              </span>
+          <div className="header-brand-group">
+            <img src="/logo.png" alt="Ainul Huda" className="brand-logo-header" />
+            <div className="header-left">
+              <h1 className="header-title">{startData.judul}</h1>
+              <div className="header-sub">
+                <span>{user.nama}</span>
+                <span>•</span>
+                <span>
+                  Terjawab {answeredCount}/{questions.length}
+                </span>
+              </div>
             </div>
           </div>
 

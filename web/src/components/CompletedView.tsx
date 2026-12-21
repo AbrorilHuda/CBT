@@ -39,10 +39,18 @@ export function CompletedView({
       <div className="receipt-wrap">
         <section className="sheet" aria-labelledby="done-heading">
           <div>
-            <span className={`badge ${isWaitingEssay ? 'badge-warn' : 'badge-ok'}`}>
-              {isWaitingEssay ? 'Terkumpul — Menunggu Koreksi Esai' : 'Ujian Selesai & Terkumpul'}
-            </span>
-            <h1 id="done-heading" className="sheet-title" style={{ marginTop: 12 }}>
+            <div className="receipt-brand">
+              <img src="/logo.png" alt="Logo Ainul Huda" className="brand-logo-receipt" />
+              <div>
+                <div className="login-kicker" style={{ marginBottom: 4 }}>
+                  CAT Ainul Huda
+                </div>
+                <span className={`badge ${isWaitingEssay ? 'badge-warn' : 'badge-ok'}`}>
+                  {isWaitingEssay ? 'Terkumpul — Menunggu Koreksi Esai' : 'Ujian Selesai & Terkumpul'}
+                </span>
+              </div>
+            </div>
+            <h1 id="done-heading" className="sheet-title" style={{ marginTop: 14 }}>
               Terima kasih, {user.nama}
             </h1>
             <p style={{ margin: '6px 0 0', color: 'var(--ink-secondary)', fontSize: '0.95rem' }}>

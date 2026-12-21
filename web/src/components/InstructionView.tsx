@@ -138,9 +138,12 @@ export function InstructionView({
     <main className="page-shell">
       <div className="instruction-wrap">
         <header className="student-topbar">
-          <div className="student-identity">
-            <span className="student-name">{user.nama}</span>
-            <span className="student-nis">NIS: {user.nis}</span>
+          <div className="topbar-brand-student">
+            <img src="/logo.png" alt="Logo Ainul Huda" className="brand-logo-topbar" />
+            <div className="student-identity">
+              <span className="student-name">{user.nama}</span>
+              <span className="student-nis">CAT Ainul Huda • NIS: {user.nis}</span>
+            </div>
           </div>
           <button
             type="button"
