@@ -3,6 +3,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 
 /**
  * Generates pre-compressed .gz siblings for built JS/CSS/SVG assets (> 1 KB)
@@ -40,7 +41,7 @@ function precompressGzipPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), precompressGzipPlugin()],
+  plugins: [react(), tailwindcss(), precompressGzipPlugin()],
   server: {
     port: 5173,
     strictPort: true,

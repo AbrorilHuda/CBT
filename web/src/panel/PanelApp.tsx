@@ -138,9 +138,9 @@ export function PanelApp() {
 
   if (booting) {
     return (
-      <main className="boot-screen">
+      <main className="min-h-dvh bg-canvas flex flex-col items-center justify-center gap-3.5 text-ink-2">
         <div className="spinner" aria-hidden="true" />
-        <span>Memuat Panel CAT Ainul Huda...</span>
+        <span className="text-sm font-medium">Memuat Panel CAT Ainul Huda...</span>
       </main>
     );
   }
@@ -163,78 +163,112 @@ export function PanelApp() {
   const ujianGroup = navItems.filter((n) => n.group === 'ujian');
   const sistemGroup = navItems.filter((n) => n.group === 'sistem');
 
-  const renderNavBtn = (item: NavItem) => (
-    <button
-      key={item.id}
-      type="button"
-      className={`panel-nav-btn ${activeTab === item.id ? 'is-active' : ''}`}
-      onClick={() => setTab(item.id)}
-    >
-      <span className="panel-nav-left">
-        <span className="panel-nav-ico">{item.icon}</span>
-        <span>{item.label}</span>
-      </span>
-      {item.id === 'grading' && pendingGrading > 0 && (
-        <span className="badge badge-warn">{pendingGrading}</span>
-      )}
-    </button>
-  );
+  const renderNavBtn = (item: NavItem) => {
+    const isActive = activeTab === item.id;
+    return (
+      <button
+        key={item.id}
+        type="button"
+        onClick={() => setTab(item.id)}
+        className={`group relative w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-left text-[0.9rem] font-semibold transition border ${
+          isActive
+            ? 'bg-brand-soft border-brand-border text-brand shadow-[0_1px_2px_rgba(15,92,110,0.06)]'
+            : 'bg-transparent border-transparent text-ink-2 hover:bg-subtle hover:text-ink'
+        }`}
+      >
+        {isActive && (
+          <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-brand" />
+        )}
+        <span className="flex items-center gap-2.5 min-w-0">
+          <span
+            className={`shrink-0 transition ${
+              isActive ? 'text-brand' : 'text-ink-3 group-hover:text-brand'
+            }`}
+          >
+            {item.icon}
+          </span>
+          <span className="truncate">{item.label}</span>
+        </span>
+        {item.id === 'grading' && pendingGrading > 0 && (
+          <span className="shrink-0 px-2 py-0.5 rounded-full text-[11px] font-bold bg-warn-soft border border-warn-border text-warn">
+            {pendingGrading}
+          </span>
+        )}
+      </button>
+    );
+  };
 
   return (
-    <div className="panel-layout">
+    <div className="min-h-dvh bg-canvas grid grid-cols-1 lg:grid-cols-[268px_minmax(0,1fr)]">
       {/* Desktop Sidebar */}
-      <aside className="panel-sidebar no-print" aria-label="Menu Panel">
+      <aside
+        className="hidden lg:flex flex-col justify-between bg-sheet border-r border-line px-3.5 py-5 sticky top-0 h-dvh overflow-y-auto no-print"
+        aria-label="Menu Panel"
+      >
         <div>
-          <div className="panel-brand">
-            <div className="panel-brand-logo">
-              <img src="/logo.png" alt="Logo Ainul Huda" />
+          <div className="flex items-center gap-3 px-1.5 pb-4 mb-4 border-b border-line">
+            <div className="w-11 h-11 rounded-xl bg-brand-soft border border-brand-border flex items-center justify-center p-1 shrink-0">
+              <img src="/logo.png" alt="Logo Ainul Huda" className="w-full h-full object-contain" />
             </div>
-            <div>
-              <div className="panel-brand-name">CAT Ainul Huda</div>
-              <div className="panel-brand-role">Panel {user.role}</div>
+            <div className="min-w-0">
+              <div className="font-bold text-[0.98rem] text-ink tracking-tight leading-tight">
+                CAT Ainul Huda
+              </div>
+              <div className="text-[11px] font-bold uppercase tracking-[0.06em] text-brand mt-0.5">
+                Panel {user.role}
+              </div>
             </div>
           </div>
 
-          <nav className="panel-nav">
+          <nav className="space-y-5">
             {ujianGroup.length > 0 && (
-              <div className="panel-nav-group">
-                <div className="panel-nav-heading">Pelaksanaan Ujian</div>
+              <div className="space-y-1">
+                <div className="px-2.5 pb-1 text-[11px] font-bold uppercase tracking-[0.08em] text-ink-3">
+                  Pelaksanaan Ujian
+                </div>
                 {ujianGroup.map(renderNavBtn)}
               </div>
             )}
             {sistemGroup.length > 0 && (
-              <div className="panel-nav-group">
-                <div className="panel-nav-heading">Peserta &amp; Sistem</div>
+              <div className="space-y-1">
+                <div className="px-2.5 pb-1 text-[11px] font-bold uppercase tracking-[0.08em] text-ink-3">
+                  Peserta &amp; Sistem
+                </div>
                 {sistemGroup.map(renderNavBtn)}
               </div>
             )}
           </nav>
         </div>
 
-        <div className="panel-sidebar-foot">
-          <div className="panel-user-card">
-            <div className="panel-user-avatar" aria-hidden="true">
+        <div className="pt-4 border-t border-line space-y-2.5">
+          <div className="flex items-center gap-2.5 px-2.5 py-2 rounded-xl bg-canvas border border-line">
+            <div
+              className="w-9 h-9 rounded-full bg-brand text-sheet text-xs font-bold flex items-center justify-center shrink-0"
+              aria-hidden="true"
+            >
               {userInitials(user.nama)}
             </div>
-            <div style={{ minWidth: 0 }}>
-              <div className="panel-user-name">{user.nama}</div>
-              <div className="panel-user-meta">
+            <div className="min-w-0">
+              <div className="font-bold text-[0.85rem] text-ink truncate leading-tight">
+                {user.nama}
+              </div>
+              <div className="font-mono text-[11px] text-ink-3 truncate mt-0.5">
                 {user.nis} • {user.role}
               </div>
             </div>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 6 }}>
+
+          <div className="grid grid-cols-[1fr_auto] gap-1.5">
             <a
               href="/"
-              className="btn btn-secondary btn-sm"
-              style={{ textDecoration: 'none' }}
+              className="inline-flex items-center justify-center h-9 px-3 rounded-lg border border-line-strong bg-sheet text-ink text-xs font-semibold hover:bg-subtle transition no-underline"
             >
               Halaman Murid
             </a>
             <button
               type="button"
-              className="btn btn-ghost btn-sm"
               onClick={() => void handleLogout()}
+              className="inline-flex items-center justify-center h-9 px-3 rounded-lg text-ink-2 text-xs font-semibold hover:bg-danger-soft hover:text-danger transition"
             >
               Keluar
             </button>
@@ -242,50 +276,59 @@ export function PanelApp() {
         </div>
       </aside>
 
-      {/* Mobile / Tablet Top Header + Horizontal Tab Strip */}
-      <header className="panel-mobile-top no-print">
-        <div className="panel-mobile-bar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <img
-              src="/logo.png"
-              alt="Ainul Huda"
-              style={{ width: 34, height: 34, objectFit: 'contain' }}
-            />
-            <div>
-              <div style={{ fontWeight: 700, fontSize: '0.94rem', lineHeight: 1.2 }}>
+      {/* Mobile / Tablet Sticky Header + Horizontal Tab Strip */}
+      <header className="lg:hidden sticky top-0 z-30 bg-sheet/95 backdrop-blur-md border-b border-line no-print">
+        <div className="flex items-center justify-between gap-2.5 px-3.5 py-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img src="/logo.png" alt="Ainul Huda" className="w-8 h-8 object-contain shrink-0" />
+            <div className="min-w-0">
+              <div className="font-bold text-sm text-ink truncate leading-tight">
                 CAT Ainul Huda
               </div>
-              <div style={{ fontSize: '0.74rem', color: 'var(--ink-muted)' }}>
+              <div className="text-[11px] text-ink-3 truncate">
                 {user.nama} • {user.role}
               </div>
             </div>
           </div>
           <button
             type="button"
-            className="btn btn-ghost btn-sm"
             onClick={() => void handleLogout()}
+            className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-ink-2 hover:bg-danger-soft hover:text-danger transition"
           >
             Keluar
           </button>
         </div>
 
-        <nav className="panel-mobile-tabs" aria-label="Menu mobile">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={`panel-tab-pill ${activeTab === item.id ? 'is-active' : ''}`}
-              onClick={() => setTab(item.id)}
-            >
-              {item.label}
-              {item.id === 'grading' && pendingGrading > 0 ? ` (${pendingGrading})` : ''}
-            </button>
-          ))}
+        <nav
+          className="flex gap-1.5 overflow-x-auto px-3 pb-2.5 [scrollbar-width:none]"
+          aria-label="Menu mobile"
+        >
+          {navItems.map((item) => {
+            const isActive = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={`shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold border transition ${
+                  isActive
+                    ? 'bg-brand border-brand text-sheet'
+                    : 'bg-sheet border-line text-ink-2 hover:bg-subtle'
+                }`}
+              >
+                {item.label}
+                {item.id === 'grading' && pendingGrading > 0 ? ` (${pendingGrading})` : ''}
+              </button>
+            );
+          })}
         </nav>
       </header>
 
       {/* Main Content */}
-      <main className="panel-main" key={activeTab}>
+      <main
+        className="w-full max-w-[1180px] mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-7 flex flex-col gap-5"
+        key={activeTab}
+      >
         {activeTab === 'monitor' && (
           <MonitorTab
             exams={exams}

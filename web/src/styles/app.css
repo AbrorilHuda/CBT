@@ -1,38 +1,75 @@
-:root {
-  --bg-canvas: #f6f4ef;
-  --bg-sheet: #fcfbf8;
-  --bg-subtle: #efeae0;
-  --bg-hover: #eae4d8;
-  --border: #ddd6c7;
-  --border-strong: #c6bda9;
+@import "tailwindcss";
 
-  --ink: #1b2430;
-  --ink-secondary: #495463;
-  --ink-muted: #697482;
+@theme {
+  --color-canvas: #f4f1ea;
+  --color-sheet: #fcfbf8;
+  --color-subtle: #ece7dc;
+  --color-hover: #e5dfd1;
+  --color-line: #dbd3c3;
+  --color-line-strong: #c4baa6;
+
+  --color-ink: #18212c;
+  --color-ink-2: #475464;
+  --color-ink-3: #6b7786;
+
+  --color-brand: #0f5c6e;
+  --color-brand-deep: #0b3b49;
+  --color-brand-hover: #0a4654;
+  --color-brand-soft: #e3f1f4;
+  --color-brand-border: #9bcad4;
+
+  --color-ok: #146c49;
+  --color-ok-soft: #e4f4ec;
+  --color-ok-border: #9ed4b8;
+
+  --color-warn: #b45309;
+  --color-warn-soft: #fef3c7;
+  --color-warn-border: #f3c46b;
+
+  --color-danger: #b42318;
+  --color-danger-hover: #991b1b;
+  --color-danger-soft: #fee4e2;
+  --color-danger-border: #f7b3ad;
+
+  --font-sans: 'Plus Jakarta Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace;
+}
+
+:root {
+  --bg-canvas: #f4f1ea;
+  --bg-sheet: #fcfbf8;
+  --bg-subtle: #ece7dc;
+  --bg-hover: #e5dfd1;
+  --border: #dbd3c3;
+  --border-strong: #c4baa6;
+
+  --ink: #18212c;
+  --ink-secondary: #475464;
+  --ink-muted: #6b7786;
 
   --accent: #0f5c6e;
   --accent-hover: #0a4654;
   --accent-soft: #e3f1f4;
   --accent-border: #9bcad4;
 
-  --ok: #156e4b;
-  --ok-soft: #e5f4ec;
-  --ok-border: #9fd5b9;
+  --ok: #146c49;
+  --ok-soft: #e4f4ec;
+  --ok-border: #9ed4b8;
 
   --warn: #b45309;
   --warn-soft: #fef3c7;
   --warn-border: #f3c46b;
 
-  --danger: #b91c1c;
+  --danger: #b42318;
   --danger-hover: #991b1b;
-  --danger-soft: #fee2e2;
-  --danger-border: #f5a6a6;
+  --danger-soft: #fee4e2;
+  --danger-border: #f7b3ad;
 
   --radius-sm: 8px;
   --radius-md: 12px;
   --radius-lg: 16px;
-  --shadow-soft: 0 2px 10px rgba(27, 36, 48, 0.05);
-  --shadow-sheet: 0 12px 36px rgba(27, 36, 48, 0.16);
+  --shadow-soft: 0 2px 10px rgba(24, 33, 44, 0.05);
+  --shadow-sheet: 0 12px 36px rgba(24, 33, 44, 0.16);
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 
   --q-font-size: 16.5px;
@@ -40,6 +77,42 @@
   --font-mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace;
 }
 
+@layer base {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background-color: var(--bg-canvas);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  input,
+  textarea {
+    font-family: inherit;
+    color: inherit;
+  }
+
+  button {
+    cursor: pointer;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: 2.5px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
 .font-scale-sm {
   --q-font-size: 14.5px;
 }
@@ -48,44 +121,6 @@
 }
 .font-scale-lg {
   --q-font-size: 19px;
-}
-
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-}
-
-html,
-body {
-  margin: 0;
-  padding: 0;
-  min-height: 100%;
-  background-color: var(--bg-canvas);
-  color: var(--ink);
-  font-family: var(--font-sans);
-  font-size: 16px;
-  line-height: 1.55;
-  -webkit-font-smoothing: antialiased;
-  -webkit-tap-highlight-color: transparent;
-}
-
-button,
-input,
-textarea {
-  font-family: inherit;
-  color: inherit;
-}
-
-button {
-  cursor: pointer;
-}
-
-button:focus-visible,
-input:focus-visible,
-textarea:focus-visible {
-  outline: 2.5px solid var(--accent);
-  outline-offset: 2px;
 }
 
 /* ---------- Shared Buttons & Badges ---------- */
@@ -1512,6 +1547,7 @@ button.badge:hover {
     font-size: 0.88rem;
     padding: 5px 9px;
   }
+}
 }
 
 @media (prefers-reduced-motion: reduce) {

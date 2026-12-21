@@ -1,5 +1,6 @@
-/* Panel Admin, Guru & Proktor Layout — extends app.css tokens */
+/* Panel Admin, Guru & Proktor Layout — extends app.css & Tailwind v4 tokens */
 
+@layer components {
 .panel-layout {
   min-height: 100dvh;
   display: grid;
@@ -1308,6 +1309,7 @@
   background: var(--bg-subtle);
   border-color: var(--border);
   color: var(--ink);
+}
 }
 
 /* ---------- Clean Print Mode for Kartu Ujian ---------- */

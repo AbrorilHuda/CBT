@@ -36,21 +36,23 @@ export function DateTime24Input({ value, onChange, compact, required }: DateTime
     onChange(`${nextDate}T${nextHour}:${nextMinute}`);
   };
 
+  const sizeCls = compact ? 'h-9 px-2 text-xs' : 'h-10 px-2.5 text-sm';
+
   return (
-    <div className={`dt24-wrap ${compact ? 'is-compact' : ''}`}>
+    <div className="flex flex-wrap items-center gap-1.5">
       <input
         type="date"
-        className="input dt24-date"
         value={date}
         required={required}
         onChange={(e) => emit(e.target.value, hour, minute)}
+        className={`flex-1 min-w-[132px] rounded-xl border border-line-strong bg-[#fffefa] text-ink focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft ${sizeCls}`}
       />
-      <div className="dt24-time" aria-label="Waktu 24 jam">
+      <div className="inline-flex items-center gap-1 shrink-0" aria-label="Waktu 24 jam">
         <select
-          className="select-input dt24-sel"
           aria-label="Jam (00-23)"
           value={hour}
           onChange={(e) => emit(date, e.target.value, minute)}
+          className={`rounded-xl border border-line-strong bg-[#fffefa] font-mono font-bold text-ink focus:outline-none focus:border-brand ${sizeCls}`}
         >
           {HOURS_24.map((h) => (
             <option key={h} value={h}>
@@ -58,12 +60,12 @@ export function DateTime24Input({ value, onChange, compact, required }: DateTime
             </option>
           ))}
         </select>
-        <span className="dt24-colon">:</span>
+        <span className="font-mono font-extrabold text-ink-2">:</span>
         <select
-          className="select-input dt24-sel"
           aria-label="Menit (00-59)"
           value={minute}
           onChange={(e) => emit(date, hour, e.target.value)}
+          className={`rounded-xl border border-line-strong bg-[#fffefa] font-mono font-bold text-ink focus:outline-none focus:border-brand ${sizeCls}`}
         >
           {MINUTES_60.map((m) => (
             <option key={m} value={m}>

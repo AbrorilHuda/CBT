@@ -38,7 +38,6 @@ function parseStudentsText(
     let kelas = '';
     let sesi = 0;
     if (parts.length === 3) {
-      // If 3rd column looks like "1" or "Sesi 1", treat it as sesi; otherwise as kelas
       if (/^(sesi\s*)?\d+$/i.test(col3)) {
         sesi = parseSesiNum(col3);
       } else {
@@ -68,14 +67,7 @@ function downloadCardsCSV(cards: StudentCardPIN[], shiftTimeMap: Record<number, 
       const sesiNum = c.sesi || 0;
       const sesiLabel = sesiNum > 0 ? `Sesi ${sesiNum}` : '';
       const jadwal = sesiNum > 0 ? (shiftTimeMap[sesiNum] || '').trim() : '';
-      return [
-        c.nis,
-        c.nama,
-        c.kelas || '',
-        sesiLabel,
-        jadwal,
-        c.pin,
-      ]
+      return [c.nis, c.nama, c.kelas || '', sesiLabel, jadwal, c.pin]
         .map((v) => `"${String(v).replace(/"/g, '""')}"`)
         .join(',');
     })
@@ -99,7 +91,6 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
   const [msg, setMsg] = useState('');
   const [errMsg, setErrMsg] = useState('');
 
-  // Newly generated / reset PIN cards ready to print or download CSV
   const [pinCards, setPinCards] = useState<StudentCardPIN[]>([]);
   const [cardTitle, setCardTitle] = useState('Kartu Peserta CAT');
   const [cardPrintSesiFilter, setCardPrintSesiFilter] = useState('all');
@@ -109,10 +100,8 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
     3: '13:00 – 14:30',
   });
 
-  // Bulk shift split state
   const [splitCount, setSplitCount] = useState(2);
 
-  // Single add form
   const [newNis, setNewNis] = useState('');
   const [newNama, setNewNama] = useState('');
   const [newKelas, setNewKelas] = useState('');
@@ -121,7 +110,6 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
   const [newPassword, setNewPassword] = useState('');
   const [busy, setBusy] = useState(false);
 
-  // Bulk import text
   const [bulkText, setBulkText] = useState('');
 
   const loadUsers = useCallback(async () => {
@@ -132,7 +120,6 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
       const res = await panelApi.listUsers(roleParam, search);
       const fetched = res.users || [];
       setUsers(fetched);
-      // Keep printable cards synced with latest student sesi/kelas changes
       if (roleParam === 'murid') {
         const byId = new Map(fetched.map((u) => [u.id, u]));
         setPinCards((prev) =>
@@ -229,7 +216,6 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
           : `${res.updated_count} santri berhasil direset ke mode Bebas (tanpa sesi).`,
       );
       await loadUsers();
-      // If user is currently on import tab, also refresh cards directly from latest student list
       if (subTab === 'import') {
         const latest = await panelApi.listUsers('murid', '');
         const byId = new Map((latest.users || []).map((u) => [u.id, u]));
@@ -358,7 +344,6 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
     }
   };
 
-  // Compute unique sessions present in students & printable cards
   const sesiCounts = users.reduce<Record<number, number>>((acc, u) => {
     const s = u.sesi || 0;
     acc[s] = (acc[s] || 0) + 1;
@@ -385,33 +370,42 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
 
   return (
     <>
-      <div className="panel-section-head no-print">
+      <div className="flex flex-wrap items-center justify-between gap-3 no-print">
         <div>
-          <h1>Peserta Santri, Sesi &amp; Kartu Ujian</h1>
-          <p className="panel-section-sub">
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-ink m-0">
+            Peserta Santri, Sesi &amp; Kartu Ujian
+          </h1>
+          <p className="text-sm text-ink-3 mt-0.5 m-0">
             Atur santri, bagi gelombang Sesi 1 / Sesi 2 secara fleksibel, reset PIN, dan cetak kartu ujian Ainul Huda.
           </p>
         </div>
-        <div className="subtab-bar">
+
+        <div className="inline-flex flex-wrap gap-1 p-1 rounded-xl bg-subtle border border-line">
           <button
             type="button"
-            className={`subtab-btn ${subTab === 'students' ? 'is-active' : ''}`}
             onClick={() => setSubTab('students')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+              subTab === 'students' ? 'bg-sheet text-brand shadow-xs' : 'text-ink-2 hover:text-ink'
+            }`}
           >
             Daftar Santri &amp; Sesi
           </button>
           <button
             type="button"
-            className={`subtab-btn ${subTab === 'import' ? 'is-active' : ''}`}
             onClick={() => setSubTab('import')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+              subTab === 'import' ? 'bg-sheet text-brand shadow-xs' : 'text-ink-2 hover:text-ink'
+            }`}
           >
             Impor Massal &amp; Kartu PIN
           </button>
           {isAdmin && (
             <button
               type="button"
-              className={`subtab-btn ${subTab === 'staff' ? 'is-active' : ''}`}
               onClick={() => setSubTab('staff')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                subTab === 'staff' ? 'bg-sheet text-brand shadow-xs' : 'text-ink-2 hover:text-ink'
+              }`}
             >
               Akun Staf
             </button>
@@ -419,52 +413,65 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
         </div>
       </div>
 
-      {msg && <div className="alert alert-ok no-print">{msg}</div>}
-      {errMsg && <div className="alert alert-error no-print">{errMsg}</div>}
+      {msg && (
+        <div className="rounded-xl border border-ok-border bg-ok-soft px-4 py-3 text-sm text-ok font-medium no-print">
+          {msg}
+        </div>
+      )}
+      {errMsg && (
+        <div className="rounded-xl border border-danger-border bg-danger-soft px-4 py-3 text-sm text-danger font-medium no-print">
+          {errMsg}
+        </div>
+      )}
 
-      {/* Printable Cards Batch (visible whenever PINs were generated/reset in this session) */}
+      {/* Printable Cards Batch */}
       {pinCards.length > 0 && (
-        <section className="panel-card">
-          <div className="toolbar-row no-print" style={{ justifyContent: 'space-between' }}>
+        <section className="panel-card rounded-2xl bg-sheet border border-line p-5 shadow-[0_2px_10px_rgba(24,33,44,0.04)] space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3 no-print">
             <div>
-              <strong>
+              <strong className="text-ink text-base">
                 Kartu Ujian Siap Cetak ({visibleCards.length}
                 {visibleCards.length !== pinCards.length ? ` dari ${pinCards.length}` : ''} santri)
               </strong>
-              <p className="panel-section-sub">
+              <p className="text-xs text-ink-3 mt-0.5 m-0">
                 PIN hanya ditampilkan saat dibuat/direset. Atur jam sesi di bawah secara bebas sebelum mencetak atau unduh CSV.
               </p>
             </div>
-            <div className="toolbar-row">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
                 onClick={() => downloadCardsCSV(visibleCards, shiftTimeLabels)}
+                className="h-9 px-3.5 rounded-xl border border-line-strong bg-sheet text-xs font-semibold text-ink hover:bg-subtle transition"
               >
                 Unduh CSV PIN
               </button>
-              <button type="button" className="btn btn-primary btn-sm" onClick={() => window.print()}>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="h-9 px-4 rounded-xl bg-brand text-sheet text-xs font-bold hover:bg-brand-hover transition"
+              >
                 Cetak Kartu ({visibleCards.length})
               </button>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setPinCards([])}>
+              <button
+                type="button"
+                onClick={() => setPinCards([])}
+                className="h-9 px-3 rounded-xl text-xs font-semibold text-ink-2 hover:bg-subtle transition"
+              >
                 Bersihkan
               </button>
             </div>
           </div>
 
-          {/* Flexible Schedule Configurator for Printed Cards */}
-          <div className="preview-box no-print" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
-              <strong style={{ fontSize: '0.88rem' }}>
+          <div className="p-4 rounded-xl border border-dashed border-line-strong bg-canvas space-y-3 no-print">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <strong className="text-xs font-bold uppercase tracking-wider text-ink-2">
                 Pengaturan Tampilan Sesi &amp; Jam di Kartu (Fleksibel)
               </strong>
-              <div className="toolbar-row" style={{ gap: 6 }}>
+              <div className="flex flex-wrap items-center gap-2">
                 <select
-                  className="select-input"
-                  style={{ minHeight: 34, fontSize: '0.82rem' }}
                   value={cardPrintSesiFilter}
                   onChange={(e) => setCardPrintSesiFilter(e.target.value)}
-                  title="Filter kartu berdasarkan sesi"
+                  className="h-9 px-2.5 rounded-lg border border-line-strong bg-[#fffefa] text-xs font-semibold text-ink"
                 >
                   <option value="all">Cetak Semua ({pinCards.length})</option>
                   {activeCardSessions.map((s) => (
@@ -473,17 +480,14 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
                     </option>
                   ))}
                   {pinCards.some((c) => !c.sesi) && (
-                    <option value="0">
-                      Tanpa Sesi ({pinCards.filter((c) => !c.sesi).length})
-                    </option>
+                    <option value="0">Tanpa Sesi ({pinCards.filter((c) => !c.sesi).length})</option>
                   )}
                 </select>
                 {examsWithShifts.length > 0 && (
                   <select
-                    className="select-input"
-                    style={{ minHeight: 34, fontSize: '0.82rem' }}
                     defaultValue=""
                     onChange={(e) => handleLoadTimesFromExam(e.target.value)}
+                    className="h-9 px-2.5 rounded-lg border border-line-strong bg-[#fffefa] text-xs font-semibold text-ink"
                   >
                     <option value="">Isi jam dari jadwal ujian...</option>
                     {examsWithShifts.map((ex) => (
@@ -496,54 +500,48 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
               </div>
             </div>
 
-            <div className="form-grid-2" style={{ gap: 8 }}>
-              <div className="field">
-                <label style={{ fontSize: '0.78rem' }}>Judul Kartu</label>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-end">
+              <div className="space-y-1">
+                <label className="block text-xs font-semibold text-ink">Judul Kartu</label>
                 <input
-                  className="input"
-                  style={{ minHeight: 36, fontSize: '0.86rem' }}
                   value={cardTitle}
                   onChange={(e) => setCardTitle(e.target.value)}
                   placeholder="Kartu Peserta CAT"
+                  className="w-full h-9 px-3 rounded-lg border border-line-strong bg-[#fffefa] text-sm text-ink focus:outline-none focus:border-brand"
                 />
               </div>
               {activeCardSessions.length === 0 ? (
-                <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8 }}>
+                <div>
                   <button
                     type="button"
-                    className="btn btn-secondary btn-sm"
                     disabled={busy}
                     onClick={() => void handleAutoSplitShifts(2)}
+                    className="h-9 px-3.5 rounded-lg border border-line-strong bg-sheet text-xs font-semibold text-ink hover:bg-subtle transition"
                   >
                     Bagi Otomatis ke Sesi 1 &amp; Sesi 2
                   </button>
                 </div>
               ) : (
-                <div style={{ fontSize: '0.8rem', color: 'var(--ink-muted)', alignSelf: 'center' }}>
+                <div className="text-xs text-ink-3 leading-relaxed">
                   Kosongkan kolom jam jika ingin kartu hanya mencetak tulisan <strong>SESI 1 / SESI 2</strong> saja (fleksibel untuk semua mapel).
                 </div>
               )}
             </div>
 
             {activeCardSessions.length > 0 && (
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))',
-                  gap: 8,
-                }}
-              >
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                 {activeCardSessions.map((sesiNum) => (
-                  <div key={sesiNum} className="field">
-                    <label style={{ fontSize: '0.78rem' }}>Jam Sesi {sesiNum} (bebas edit / kosongkan)</label>
+                  <div key={sesiNum} className="space-y-1">
+                    <label className="block text-xs font-semibold text-ink">
+                      Jam Sesi {sesiNum} (bebas edit / kosongkan)
+                    </label>
                     <input
-                      className="input"
-                      style={{ minHeight: 36, fontSize: '0.86rem' }}
                       placeholder="Contoh: 07:30 – 09:00"
                       value={shiftTimeLabels[sesiNum] ?? ''}
                       onChange={(e) =>
                         setShiftTimeLabels((prev) => ({ ...prev, [sesiNum]: e.target.value }))
                       }
+                      className="w-full h-9 px-3 rounded-lg border border-line-strong bg-[#fffefa] text-sm font-mono text-ink focus:outline-none focus:border-brand"
                     />
                   </div>
                 ))}
@@ -551,57 +549,59 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
             )}
           </div>
 
-          <div className="print-cards-grid">
+          <div className="print-cards-grid grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {visibleCards.map((c) => {
               const sesiNum = c.sesi || 0;
               const jamLabel = sesiNum > 0 ? (shiftTimeLabels[sesiNum] || '').trim() : '';
               return (
-                <div key={`${c.nis}-${c.pin}`} className="exam-card-ticket">
-                  <div className="ticket-head">
-                    <img src="/logo.png" alt="Logo Ainul Huda" />
+                <div
+                  key={`${c.nis}-${c.pin}`}
+                  className="exam-card-ticket rounded-xl border border-line-strong bg-white p-3.5 flex flex-col gap-2"
+                >
+                  <div className="flex items-center gap-2.5 pb-2 border-b border-line">
+                    <img src="/logo.png" alt="Logo Ainul Huda" className="w-8 h-8 object-contain" />
                     <div>
-                      <div
-                        style={{
-                          fontSize: '0.7rem',
-                          fontWeight: 700,
-                          textTransform: 'uppercase',
-                          color: 'var(--accent)',
-                        }}
-                      >
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-brand">
                         Pondok Pesantren Ainul Huda
                       </div>
-                      <div style={{ fontSize: '0.88rem', fontWeight: 700 }}>
+                      <div className="text-sm font-bold text-ink leading-tight">
                         {cardTitle || 'Kartu Peserta CAT'}
                       </div>
                     </div>
                   </div>
-                  <div style={{ fontSize: '0.88rem', display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <div className="text-sm space-y-0.5">
                     <div>
-                      <span style={{ color: 'var(--ink-muted)' }}>Nama: </span>
-                      <strong>{c.nama}</strong>
+                      <span className="text-ink-3">Nama: </span>
+                      <strong className="text-ink">{c.nama}</strong>
                     </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <div className="flex flex-wrap justify-between gap-2">
                       <span>
-                        <span style={{ color: 'var(--ink-muted)' }}>NIS: </span>
-                        <strong style={{ fontFamily: 'var(--font-mono)' }}>{c.nis}</strong>
+                        <span className="text-ink-3">NIS: </span>
+                        <strong className="font-mono text-ink">{c.nis}</strong>
                       </span>
                       {c.kelas && (
                         <span>
-                          <span style={{ color: 'var(--ink-muted)' }}>Kelas: </span>
-                          <strong>{c.kelas}</strong>
+                          <span className="text-ink-3">Kelas: </span>
+                          <strong className="text-ink">{c.kelas}</strong>
                         </span>
                       )}
                     </div>
                   </div>
                   {sesiNum > 0 && (
-                    <div className="ticket-shift-box">
-                      <span className="ticket-shift-badge">SESI {sesiNum}</span>
-                      {jamLabel && <span className="ticket-shift-time">{jamLabel}</span>}
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg bg-brand-soft border border-brand-border">
+                      <span className="text-xs font-extrabold tracking-wider text-brand">
+                        SESI {sesiNum}
+                      </span>
+                      {jamLabel && (
+                        <span className="text-xs font-bold font-mono text-ink">{jamLabel}</span>
+                      )}
                     </div>
                   )}
-                  <div className="ticket-pin-box">
-                    <span style={{ fontSize: '0.78rem', fontWeight: 600 }}>PIN LOGIN</span>
-                    <span className="ticket-pin-val">{c.pin}</span>
+                  <div className="px-2.5 py-2 rounded-lg bg-subtle flex items-center justify-between font-mono">
+                    <span className="text-[11px] font-bold text-ink-2">PIN LOGIN</span>
+                    <span className="text-lg font-extrabold tracking-[0.14em] text-brand">
+                      {c.pin}
+                    </span>
                   </div>
                 </div>
               );
@@ -611,37 +611,32 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
       )}
 
       {subTab === 'students' && (
-        <div className="panel-card no-print">
-          <form onSubmit={handleAddStudent} className="toolbar-row">
+        <section className="rounded-2xl bg-sheet border border-line p-4 sm:p-6 shadow-[0_2px_10px_rgba(24,33,44,0.04)] space-y-4 no-print">
+          <form onSubmit={handleAddStudent} className="flex flex-wrap items-center gap-2.5">
             <input
-              className="input"
-              style={{ maxWidth: 155, minHeight: 42 }}
               placeholder="NIS (mis. 2026001)"
               value={newNis}
               onChange={(e) => setNewNis(e.target.value)}
               required
+              className="h-10 w-36 px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft"
             />
             <input
-              className="input"
-              style={{ flex: 1, minWidth: 180, minHeight: 42 }}
               placeholder="Nama lengkap santri"
               value={newNama}
               onChange={(e) => setNewNama(e.target.value)}
               required
+              className="h-10 flex-1 min-w-[180px] px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft"
             />
             <input
-              className="input"
-              style={{ maxWidth: 120, minHeight: 42 }}
               placeholder="Kelas (opsional)"
               value={newKelas}
               onChange={(e) => setNewKelas(e.target.value)}
+              className="h-10 w-28 px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink focus:outline-none focus:border-brand"
             />
             <select
-              className="select-input"
-              style={{ minHeight: 42 }}
               value={newSesi}
               onChange={(e) => setNewSesi(Number(e.target.value))}
-              title="Sesi gelombang santri"
+              className="h-10 px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink"
             >
               <option value={0}>Sesi: Bebas</option>
               {MAX_SESI_OPTIONS.map((n) => (
@@ -652,37 +647,26 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
             </select>
             <button
               type="submit"
-              className="btn btn-primary btn-sm"
-              style={{ minHeight: 42 }}
               disabled={busy}
+              className="h-10 px-4 rounded-xl bg-brand text-sheet text-xs font-bold hover:bg-brand-hover disabled:opacity-60 transition"
             >
               + Tambah Santri
             </button>
           </form>
 
           {/* Auto-split shift toolbar */}
-          <div
-            className="preview-box"
-            style={{
-              display: 'flex',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-            }}
-          >
-            <div style={{ fontSize: '0.86rem' }}>
-              <strong>Pembagian Sesi Otomatis:</strong>{' '}
-              <span style={{ color: 'var(--ink-secondary)' }}>
-                Bagi rata semua santri menjadi beberapa gelombang (tetap bisa diubah manual per santri kapan saja).
+          <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl border border-dashed border-line-strong bg-canvas">
+            <div className="text-xs sm:text-sm">
+              <strong className="text-ink">Pembagian Sesi Otomatis:</strong>{' '}
+              <span className="text-ink-2">
+                Bagi rata semua santri menjadi beberapa gelombang (tetap bisa diubah manual kapan saja).
               </span>
             </div>
-            <div className="toolbar-row" style={{ gap: 8 }}>
+            <div className="flex flex-wrap items-center gap-2">
               <select
-                className="select-input"
-                style={{ minHeight: 36, fontSize: '0.84rem' }}
                 value={splitCount}
                 onChange={(e) => setSplitCount(Number(e.target.value))}
+                className="h-9 px-2.5 rounded-lg border border-line-strong bg-[#fffefa] text-xs font-semibold text-ink"
               >
                 <option value={2}>2 Sesi (Sesi 1 &amp; 2)</option>
                 <option value={3}>3 Sesi (Sesi 1, 2 &amp; 3)</option>
@@ -691,38 +675,36 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
               </select>
               <button
                 type="button"
-                className="btn btn-primary btn-sm"
                 disabled={busy || users.length === 0}
                 onClick={() => void handleAutoSplitShifts(splitCount)}
+                className="h-9 px-3.5 rounded-lg bg-brand text-sheet text-xs font-bold hover:bg-brand-hover disabled:opacity-50 transition"
               >
                 Bagi Otomatis
               </button>
               <button
                 type="button"
-                className="btn btn-ghost btn-sm"
                 disabled={busy || users.length === 0}
                 onClick={() => void handleAutoSplitShifts(0)}
+                className="h-9 px-3 rounded-lg text-xs font-semibold text-ink-2 hover:bg-subtle disabled:opacity-50 transition"
               >
                 Reset Bebas
               </button>
             </div>
           </div>
 
-          <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
-            <div className="toolbar-row">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
               <input
                 type="search"
-                className="input"
-                style={{ maxWidth: 260, minHeight: 40 }}
                 placeholder="Cari NIS, nama, atau kelas..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
+                className="h-10 w-60 px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft"
               />
               <select
-                className="select-input"
-                style={{ minHeight: 40 }}
                 value={sesiFilter}
                 onChange={(e) => setSesiFilter(e.target.value)}
+                className="h-10 px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink"
               >
                 <option value="all">Semua Sesi ({users.length})</option>
                 {MAX_SESI_OPTIONS.filter((n) => (sesiCounts[n] || 0) > 0).map((n) => (
@@ -735,26 +717,28 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
                 )}
               </select>
             </div>
-            <span style={{ fontSize: '0.84rem', color: 'var(--ink-muted)' }}>
-              {loading ? 'Memuat...' : `Menampilkan ${filteredStudents.length} dari ${users.length} santri`}
+            <span className="text-xs text-ink-3">
+              {loading
+                ? 'Memuat...'
+                : `Menampilkan ${filteredStudents.length} dari ${users.length} santri`}
             </span>
           </div>
 
-          <div className="table-scroll">
-            <table className="data-table">
+          <div className="overflow-x-auto rounded-xl border border-line">
+            <table className="w-full border-collapse text-sm">
               <thead>
-                <tr>
-                  <th>NIS</th>
-                  <th>Nama Santri</th>
-                  <th>Kelas / Ruang</th>
-                  <th>Sesi Gelombang</th>
-                  <th>Aksi</th>
+                <tr className="bg-subtle/80 text-left text-[11px] font-bold uppercase tracking-wider text-ink-2 border-b border-line">
+                  <th className="py-2.5 px-3">NIS</th>
+                  <th className="py-2.5 px-3">Nama Santri</th>
+                  <th className="py-2.5 px-3">Kelas / Ruang</th>
+                  <th className="py-2.5 px-3">Sesi Gelombang</th>
+                  <th className="py-2.5 px-3">Aksi</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-line">
                 {filteredStudents.length === 0 ? (
                   <tr>
-                    <td colSpan={5} style={{ textAlign: 'center', padding: 24, color: 'var(--ink-muted)' }}>
+                    <td colSpan={5} className="text-center py-8 text-ink-3">
                       {users.length === 0
                         ? 'Belum ada data santri. Tambahkan di atas atau gunakan tab Impor Massal.'
                         : 'Tidak ada santri yang cocok dengan filter.'}
@@ -762,13 +746,11 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
                   </tr>
                 ) : (
                   filteredStudents.map((u) => (
-                    <tr key={u.id}>
-                      <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{u.nis}</td>
-                      <td style={{ fontWeight: 600 }}>{u.nama}</td>
-                      <td>
+                    <tr key={u.id} className="hover:bg-canvas/70 transition">
+                      <td className="py-2.5 px-3 font-mono font-semibold text-ink">{u.nis}</td>
+                      <td className="py-2.5 px-3 font-semibold text-ink">{u.nama}</td>
+                      <td className="py-2.5 px-3">
                         <input
-                          className="input"
-                          style={{ minHeight: 34, maxWidth: 120, padding: '4px 8px', fontSize: '0.84rem' }}
                           defaultValue={u.kelas || ''}
                           key={`${u.id}-k-${u.kelas || ''}`}
                           placeholder="—"
@@ -778,16 +760,16 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
                               void handleQuickUpdateStudent(u, val, u.sesi || 0);
                             }
                           }}
+                          className="h-8 w-28 px-2.5 rounded-lg border border-line-strong bg-[#fffefa] text-xs text-ink focus:outline-none focus:border-brand"
                         />
                       </td>
-                      <td>
+                      <td className="py-2.5 px-3">
                         <select
-                          className="select-input"
-                          style={{ minHeight: 34, padding: '4px 8px', fontSize: '0.84rem' }}
                           value={u.sesi || 0}
                           onChange={(e) =>
                             void handleQuickUpdateStudent(u, u.kelas || '', Number(e.target.value))
                           }
+                          className="h-8 px-2 rounded-lg border border-line-strong bg-[#fffefa] text-xs font-semibold text-ink focus:outline-none focus:border-brand"
                         >
                           <option value={0}>Bebas</option>
                           {MAX_SESI_OPTIONS.map((n) => (
@@ -797,20 +779,20 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
                           ))}
                         </select>
                       </td>
-                      <td>
-                        <div className="toolbar-row" style={{ gap: 6 }}>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
                           <button
                             type="button"
-                            className="btn btn-secondary btn-sm"
                             onClick={() => void handleResetPin(u)}
+                            className="h-8 px-2.5 rounded-lg border border-line-strong bg-sheet text-xs font-semibold text-ink hover:bg-subtle transition"
                           >
                             Reset PIN
                           </button>
                           {isAdmin && (
                             <button
                               type="button"
-                              className="btn btn-danger-outline btn-sm"
                               onClick={() => void handleDeleteUser(u)}
+                              className="h-8 px-2.5 rounded-lg border border-danger-border bg-sheet text-xs font-semibold text-danger hover:bg-danger-soft transition"
                             >
                               Hapus
                             </button>
@@ -823,123 +805,139 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
               </tbody>
             </table>
           </div>
-        </div>
+        </section>
       )}
 
       {subTab === 'import' && (
-        <div className="panel-card no-print">
-          <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
+        <section className="rounded-2xl bg-sheet border border-line p-5 sm:p-6 shadow-[0_2px_10px_rgba(24,33,44,0.04)] space-y-4 no-print">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <strong>Impor Massal Santri (CSV atau Salin dari Excel)</strong>
-              <p className="panel-section-sub">
-                Format fleksibel: <code>NIS,Nama</code> atau <code>NIS,Nama,Kelas,Sesi</code> (boleh koma, titik koma, atau copy-paste langsung dari Excel). Sesi juga bisa dibagi otomatis setelah impor.
+              <h2 className="text-base font-bold text-ink m-0">
+                Impor Massal Santri (CSV atau Salin dari Excel)
+              </h2>
+              <p className="text-xs text-ink-3 mt-1 m-0">
+                Format fleksibel: <code className="font-mono text-ink">NIS,Nama</code> atau{' '}
+                <code className="font-mono text-ink">NIS,Nama,Kelas,Sesi</code> (boleh koma, titik koma, atau copy-paste langsung dari Excel). Sesi juga bisa dibagi otomatis setelah impor.
               </p>
             </div>
-            <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
+            <label className="inline-flex items-center h-9 px-3.5 rounded-xl border border-line-strong bg-sheet text-xs font-semibold text-ink hover:bg-subtle cursor-pointer transition">
               Pilih Berkas .CSV
-              <input type="file" accept=".csv,.txt" style={{ display: 'none' }} onChange={handleCSVFile} />
+              <input type="file" accept=".csv,.txt" className="hidden" onChange={handleCSVFile} />
             </label>
           </div>
 
           <textarea
-            className="textarea-input"
-            style={{ minHeight: 160, fontFamily: 'var(--font-mono)', fontSize: '0.88rem' }}
             placeholder={'NIS,Nama,Kelas,Sesi\n2026001,Ahmad Fauzi,IX-A,1\n2026002,Siti Rahmawati,IX-A,2'}
             value={bulkText}
             onChange={(e) => setBulkText(e.target.value)}
+            className="w-full min-h-[170px] p-3.5 rounded-xl border border-line-strong bg-[#fffefa] font-mono text-sm text-ink focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft"
           />
 
-          <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
-            <span style={{ fontSize: '0.88rem', fontWeight: 600 }}>
-              Terdeteksi: {parsedBulk.length} baris santri valid
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="text-sm font-semibold text-ink">
+              Terdeteksi: <strong className="text-brand">{parsedBulk.length}</strong> baris santri valid
             </span>
             <button
               type="button"
-              className="btn btn-primary"
               disabled={busy || parsedBulk.length === 0}
               onClick={() => void handleImportSubmit()}
+              className="h-11 px-5 rounded-xl bg-brand text-sheet text-sm font-bold hover:bg-brand-hover disabled:opacity-50 transition"
             >
               {busy ? 'Mengimpor...' : `Impor ${parsedBulk.length} Santri & Buat Kartu PIN`}
             </button>
           </div>
-        </div>
+        </section>
       )}
 
       {subTab === 'staff' && isAdmin && (
-        <div className="panel-card no-print">
-          <form onSubmit={handleAddStaff} className="form-grid-2">
-            <div className="field">
-              <label>Username Staf</label>
+        <section className="rounded-2xl bg-sheet border border-line p-5 sm:p-6 shadow-[0_2px_10px_rgba(24,33,44,0.04)] space-y-5 no-print">
+          <form onSubmit={handleAddStaff} className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold text-ink">Username Staf</label>
               <input
-                className="input"
                 value={newNis}
                 onChange={(e) => setNewNis(e.target.value)}
                 placeholder="Contoh: proktor1"
                 required
+                className="w-full h-10 px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft"
               />
             </div>
-            <div className="field">
-              <label>Nama Lengkap</label>
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold text-ink">Nama Lengkap</label>
               <input
-                className="input"
                 value={newNama}
                 onChange={(e) => setNewNama(e.target.value)}
                 placeholder="Contoh: Ustadz Hasan"
                 required
+                className="w-full h-10 px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft"
               />
             </div>
-            <div className="field">
-              <label>Peran (Role)</label>
-              <select className="select-input" value={newRole} onChange={(e) => setNewRole(e.target.value)}>
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold text-ink">Peran (Role)</label>
+              <select
+                value={newRole}
+                onChange={(e) => setNewRole(e.target.value)}
+                className="w-full h-10 px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink"
+              >
                 <option value="proktor">Proktor (Pengawas Ruang)</option>
                 <option value="guru">Guru (Bank Soal &amp; Koreksi Esai)</option>
                 <option value="admin">Admin (Akses Penuh)</option>
               </select>
             </div>
-            <div className="field">
-              <label>Password (minimal 8 karakter)</label>
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold text-ink">
+                Password (minimal 8 karakter)
+              </label>
               <input
-                className="input"
                 type="password"
                 minLength={8}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 required
+                className="w-full h-10 px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft"
               />
             </div>
-            <div>
-              <button type="submit" className="btn btn-primary" disabled={busy}>
+            <div className="md:col-span-2">
+              <button
+                type="submit"
+                disabled={busy}
+                className="h-10 px-5 rounded-xl bg-brand text-sheet text-sm font-bold hover:bg-brand-hover disabled:opacity-60 transition"
+              >
                 + Tambah Akun Staf
               </button>
             </div>
           </form>
 
-          <div className="table-scroll">
-            <table className="data-table">
+          <div className="overflow-x-auto rounded-xl border border-line">
+            <table className="w-full border-collapse text-sm">
               <thead>
-                <tr>
-                  <th>Username</th>
-                  <th>Nama</th>
-                  <th>Role</th>
-                  <th>Aksi</th>
+                <tr className="bg-subtle/80 text-left text-[11px] font-bold uppercase tracking-wider text-ink-2 border-b border-line">
+                  <th className="py-2.5 px-3">Username</th>
+                  <th className="py-2.5 px-3">Nama</th>
+                  <th className="py-2.5 px-3">Role</th>
+                  <th className="py-2.5 px-3">Aksi</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-line">
                 {users.map((u) => (
-                  <tr key={u.id}>
-                    <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{u.nis}</td>
-                    <td style={{ fontWeight: 600 }}>{u.nama}</td>
-                    <td>
-                      <span className="badge badge-accent">{u.role}</span>
+                  <tr key={u.id} className="hover:bg-canvas/70 transition">
+                    <td className="py-2.5 px-3 font-mono font-semibold text-ink">{u.nis}</td>
+                    <td className="py-2.5 px-3 font-semibold text-ink">{u.nama}</td>
+                    <td className="py-2.5 px-3">
+                      <span className="inline-flex px-2.5 py-0.5 rounded-full text-xs font-bold bg-brand-soft border border-brand-border text-brand uppercase">
+                        {u.role}
+                      </span>
                     </td>
-                    <td>
+                    <td className="py-2.5 px-3">
                       {u.id === currentUser.id ? (
-                        <span className="badge">Akun Anda</span>
+                        <span className="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-subtle border border-line text-ink-2">
+                          Akun Anda
+                        </span>
                       ) : (
                         <button
                           type="button"
-                          className="btn btn-danger-outline btn-sm"
                           onClick={() => void handleDeleteUser(u)}
+                          className="h-8 px-3 rounded-lg border border-danger-border bg-sheet text-xs font-semibold text-danger hover:bg-danger-soft transition"
                         >
                           Hapus
                         </button>
@@ -950,7 +948,7 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
               </tbody>
             </table>
           </div>
-        </div>
+        </section>
       )}
     </>
   );
