@@ -238,6 +238,44 @@ func MergeShiftsIntoSettings(settingsJSON string, shifts []ExamShift) string {
 	return string(b)
 }
 
+// ParseTokenExpiresAt returns the Unix timestamp when the exam's active token expires (0 = no expiration).
+func ParseTokenExpiresAt(settingsJSON string) int64 {
+	if strings.TrimSpace(settingsJSON) == "" {
+		return 0
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(settingsJSON), &root); err != nil {
+		return 0
+	}
+	raw, ok := root["token_expires_at"]
+	if !ok || len(raw) == 0 {
+		return 0
+	}
+	var exp int64
+	if err := json.Unmarshal(raw, &exp); err != nil || exp < 0 {
+		return 0
+	}
+	return exp
+}
+
+// MergeTokenExpiresAtIntoSettings stores or clears token_expires_at in exams.settings_json.
+func MergeTokenExpiresAtIntoSettings(settingsJSON string, expiresAt int64) string {
+	root := map[string]any{"acak_soal": true}
+	if strings.TrimSpace(settingsJSON) != "" {
+		_ = json.Unmarshal([]byte(settingsJSON), &root)
+	}
+	if expiresAt <= 0 {
+		delete(root, "token_expires_at")
+	} else {
+		root["token_expires_at"] = expiresAt
+	}
+	b, err := json.Marshal(root)
+	if err != nil {
+		return `{"acak_soal":true}`
+	}
+	return string(b)
+}
+
 // FindShiftForStudent returns the shift configured for studentSesi (if any).
 func FindShiftForStudent(settingsJSON string, studentSesi int) (ExamShift, bool) {
 	if studentSesi <= 0 {

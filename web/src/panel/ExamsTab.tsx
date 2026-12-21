@@ -238,6 +238,7 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
       selesai: fromDatetimeLocalValue(exSelesai, now + 86400),
       token: exToken.trim().toUpperCase(),
       token_active: exTokenActive,
+      token_ttl_seconds: exTokenActive ? 180 : 0,
       aturan: exAturan,
       anti_cheat: exAntiCheat,
       shifts: parsedShifts,
@@ -704,7 +705,7 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                     checked={exTokenActive}
                     onChange={(e) => setExTokenActive(e.target.checked)}
                   />
-                  Langsung buka pintu token (santri bisa segera login)
+                  Langsung buka pintu token (berlaku 3 menit)
                 </label>
               )}
 

@@ -90,6 +90,8 @@ export function MonitorTab({
   const [msg, setMsg] = useState('');
   const [liveAlerts, setLiveAlerts] = useState<LiveViolationAlert[]>([]);
   const [busyAction, setBusyAction] = useState<string>('');
+  const [tokenTTL, setTokenTTL] = useState<number>(180); // default 3 menit
+  const [tokenRemSec, setTokenRemSec] = useState<number>(0);
 
   // Violation Log Modal state
   const [logTarget, setLogTarget] = useState<MonitorParticipant | null>(null);
@@ -182,6 +184,7 @@ export function MonitorTab({
       }
 
       setMonitor(res);
+      setTokenRemSec(res.exam.token_remaining_seconds ?? 0);
     } catch {
       // ignore transient poll error
     } finally {
@@ -199,6 +202,16 @@ export function MonitorTab({
     return () => window.clearInterval(id);
   }, [autoRefresh, selectedExamId, loadMonitor]);
 
+  // Smooth 1-second local countdown for active expiring token
+  useEffect(() => {
+    if (!monitor?.exam.token_active || !monitor.exam.token_expires_at) return;
+    if (tokenRemSec <= 0) return;
+    const id = window.setInterval(() => {
+      setTokenRemSec((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [monitor?.exam.token_active, monitor?.exam.token_expires_at, tokenRemSec > 0]);
+
   const handleToggleSound = () => {
     const next = !soundEnabled;
     setSoundEnabled(next);
@@ -213,14 +226,17 @@ export function MonitorTab({
     setBusyAction('token');
     setMsg('');
     try {
-      await panelApi.setExamToken(selectedExamId, active, newToken);
+      const ttl = active ? tokenTTL : 0;
+      const res = await panelApi.setExamToken(selectedExamId, active, newToken, ttl);
+      setTokenRemSec(res.token_remaining_seconds ?? 0);
       await Promise.all([loadMonitor(), onRefreshAll()]);
+      const ttlNote = ttl > 0 ? ` (berlaku ${Math.round(ttl / 60)} menit)` : ' (tanpa batas waktu)';
       setMsg(
         newToken
-          ? `Token ujian diganti menjadi ${newToken} (${active ? 'Dibuka' : 'Ditutup'}).`
+          ? `Token ujian diganti menjadi ${newToken}${active ? ` — DIBUKA${ttlNote}` : ' (Ditutup)'}.`
           : active
-            ? 'Pintu token ujian DIBUKA — santri kini dapat login.'
-            : 'Pintu token ujian DITUTUP — santri baru tidak bisa login.',
+            ? `Pintu token ujian DIBUKA${ttlNote} — santri kini dapat memasukkan token.`
+            : 'Pintu token ujian DITUTUP — santri baru tidak bisa masuk.',
       );
     } catch (err) {
       setMsg(err instanceof Error ? err.message : 'Gagal memperbarui token');
@@ -569,92 +585,146 @@ export function MonitorTab({
           </div>
 
           {/* Token Gate Control Banner */}
-          {monitor && (
-            <div className="flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5 rounded-2xl bg-brand-soft/80 border border-brand-border">
-              <div>
-                <div className="text-[11px] font-bold uppercase tracking-wider text-ink-2 mb-1">
-                  Token Ujian Aktif
-                </div>
-                <div className="flex items-center gap-3 flex-wrap">
-                  <span className="font-mono text-2xl sm:text-3xl font-extrabold tracking-[0.16em] text-brand leading-none">
-                    {monitor.exam.token}
-                  </span>
-                  <span
-                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border ${
-                      monitor.exam.token_active
-                        ? 'bg-ok-soft border-ok-border text-ok'
-                        : 'bg-warn-soft border-warn-border text-warn'
-                    }`}
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        monitor.exam.token_active ? 'bg-ok' : 'bg-warn'
-                      }`}
-                    />
-                    {monitor.exam.token_active ? 'Pintu Terbuka' : 'Pintu Tertutup'}
-                  </span>
-                </div>
+          {monitor &&
+            (() => {
+              const hasExpiry = Boolean(monitor.exam.token_expires_at && monitor.exam.token_expires_at > 0);
+              const isExpired = monitor.exam.token_active && hasExpiry && tokenRemSec <= 0;
+              const isEffectivelyOpen = monitor.exam.token_active && !isExpired;
+              const ttlMinLabel = tokenTTL > 0 ? `${Math.round(tokenTTL / 60)} Mnt` : 'Tanpa Batas';
 
-                {monitor.exam.shifts && monitor.exam.shifts.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 mt-3">
-                    {monitor.exam.shifts.map((sh) => {
-                      const pad = (n: number) => String(n).padStart(2, '0');
-                      const d1 = new Date(sh.mulai * 1000);
-                      const d2 = new Date(sh.selesai * 1000);
-                      const sStr = `${pad(d1.getHours())}:${pad(d1.getMinutes())}`;
-                      const eStr = `${pad(d2.getHours())}:${pad(d2.getMinutes())}`;
-                      const active = sesiFilter === String(sh.sesi);
-                      return (
-                        <button
-                          key={sh.sesi}
-                          type="button"
-                          onClick={() => {
-                            const nextSesi = sesiFilter === String(sh.sesi) ? 'all' : String(sh.sesi);
-                            setSesiFilter(nextSesi);
-                            if (nextSesi !== 'all' && statusFilter === 'joined' && examCounts.joined === 0) {
-                              setStatusFilter('all');
-                            }
-                          }}
-                          title="Klik untuk memfilter tabel khusus sesi ini"
-                          className={`px-2.5 py-1 rounded-full text-xs font-semibold border transition ${
-                            active
-                              ? 'bg-brand border-brand text-sheet'
-                              : 'bg-sheet/80 border-brand-border text-ink hover:bg-sheet'
-                          }`}
-                        >
-                          Sesi {sh.sesi}
-                          {sh.label ? ` (${sh.label})` : ''}: {sStr}–{eStr}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={busyAction === 'token'}
-                  onClick={() => void handleToggleToken(!monitor.exam.token_active)}
-                  className={`h-10 px-4 rounded-xl text-xs font-bold transition ${
-                    monitor.exam.token_active
-                      ? 'bg-sheet border border-danger-border text-danger hover:bg-danger-soft'
-                      : 'bg-brand text-sheet hover:bg-brand-hover'
+              return (
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5 rounded-2xl border ${
+                    isExpired
+                      ? 'bg-danger-soft/50 border-danger-border'
+                      : 'bg-brand-soft/80 border-brand-border'
                   }`}
                 >
-                  {monitor.exam.token_active ? 'Tutup Pintu Token' : 'Buka Pintu Token'}
-                </button>
-                <button
-                  type="button"
-                  disabled={busyAction === 'token'}
-                  onClick={() => void handleToggleToken(monitor.exam.token_active, randomToken(6))}
-                  className="h-10 px-3.5 rounded-xl bg-sheet border border-line-strong text-xs font-semibold text-ink hover:bg-subtle transition"
-                >
-                  Acak Token Baru
-                </button>
-              </div>
-            </div>
-          )}
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-ink-2 mb-1">
+                      Token Ujian {isExpired ? '(Sudah Kedaluwarsa)' : 'Aktif'}
+                    </div>
+                    <div className="flex items-center gap-3 flex-wrap">
+                      <span
+                        className={`font-mono text-2xl sm:text-3xl font-extrabold tracking-[0.16em] leading-none ${
+                          isExpired ? 'text-danger/60 line-through' : 'text-brand'
+                        }`}
+                      >
+                        {monitor.exam.token}
+                      </span>
+
+                      {isExpired ? (
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border bg-danger-soft border-danger-border text-danger">
+                          <span className="w-1.5 h-1.5 rounded-full bg-danger" />
+                          Kedaluwarsa (00:00)
+                        </span>
+                      ) : isEffectivelyOpen ? (
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border font-mono ${
+                            hasExpiry && tokenRemSec <= 30
+                              ? 'bg-warn-soft border-warn-border text-warn animate-pulse'
+                              : 'bg-ok-soft border-ok-border text-ok'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              hasExpiry && tokenRemSec <= 30 ? 'bg-warn' : 'bg-ok'
+                            }`}
+                          />
+                          {hasExpiry
+                            ? `Aktif · Sisa ${formatCountdown(tokenRemSec)}`
+                            : 'Aktif (Tanpa Batas)'}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border bg-warn-soft border-warn-border text-warn">
+                          <span className="w-1.5 h-1.5 rounded-full bg-warn" />
+                          Pintu Tertutup
+                        </span>
+                      )}
+                    </div>
+
+                    {monitor.exam.shifts && monitor.exam.shifts.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 mt-3">
+                        {monitor.exam.shifts.map((sh) => {
+                          const pad = (n: number) => String(n).padStart(2, '0');
+                          const d1 = new Date(sh.mulai * 1000);
+                          const d2 = new Date(sh.selesai * 1000);
+                          const sStr = `${pad(d1.getHours())}:${pad(d1.getMinutes())}`;
+                          const eStr = `${pad(d2.getHours())}:${pad(d2.getMinutes())}`;
+                          const active = sesiFilter === String(sh.sesi);
+                          return (
+                            <button
+                              key={sh.sesi}
+                              type="button"
+                              onClick={() => {
+                                const nextSesi = sesiFilter === String(sh.sesi) ? 'all' : String(sh.sesi);
+                                setSesiFilter(nextSesi);
+                                if (nextSesi !== 'all' && statusFilter === 'joined' && examCounts.joined === 0) {
+                                  setStatusFilter('all');
+                                }
+                              }}
+                              title="Klik untuk memfilter tabel khusus sesi ini"
+                              className={`px-2.5 py-1 rounded-full text-xs font-semibold border transition ${
+                                active
+                                  ? 'bg-brand border-brand text-sheet'
+                                  : 'bg-sheet/80 border-brand-border text-ink hover:bg-sheet'
+                              }`}
+                            >
+                              Sesi {sh.sesi}
+                              {sh.label ? ` (${sh.label})` : ''}: {sStr}–{eStr}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Masa berlaku token"
+                      value={tokenTTL}
+                      onChange={(e) => setTokenTTL(Number(e.target.value))}
+                      className="h-10 px-2.5 rounded-xl bg-sheet border border-line-strong text-xs font-bold text-ink focus:outline-none focus:border-brand"
+                      title="Masa berlaku token setiap kali dibuka atau diacak"
+                    >
+                      <option value={180}>Berlaku 3 Menit</option>
+                      <option value={300}>Berlaku 5 Menit</option>
+                      <option value={600}>Berlaku 10 Menit</option>
+                      <option value={0}>Tanpa Batas</option>
+                    </select>
+
+                    {isEffectivelyOpen ? (
+                      <button
+                        type="button"
+                        disabled={busyAction === 'token'}
+                        onClick={() => void handleToggleToken(false)}
+                        className="h-10 px-4 rounded-xl text-xs font-bold bg-sheet border border-danger-border text-danger hover:bg-danger-soft transition"
+                      >
+                        Tutup Pintu Token
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busyAction === 'token'}
+                        onClick={() => void handleToggleToken(true)}
+                        className="h-10 px-4 rounded-xl text-xs font-bold bg-brand text-sheet hover:bg-brand-hover transition"
+                      >
+                        {isExpired ? `Aktifkan Lagi (${ttlMinLabel})` : `Buka Token (${ttlMinLabel})`}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={busyAction === 'token'}
+                      onClick={() => void handleToggleToken(true, randomToken(6))}
+                      className="h-10 px-3.5 rounded-xl bg-sheet border border-line-strong text-xs font-bold text-ink hover:bg-subtle transition"
+                    >
+                      Acak Token Baru ({ttlMinLabel})
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
 
           {/* Live Anti-Cheat Incident Queue */}
           {liveAlerts.length > 0 &&

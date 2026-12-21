@@ -334,6 +334,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeErrorCode(w, http.StatusForbidden, "exam_not_open", "jadwal ujian belum dibuka atau sudah berakhir")
 			return
 		}
+		if errors.Is(err, auth.ErrExamTokenExpired) {
+			writeErrorCode(w, http.StatusUnauthorized, "token_expired", "token ujian sudah kedaluwarsa, minta pengawas merilis token baru")
+			return
+		}
 		if errors.Is(err, auth.ErrExamTokenClosed) {
 			writeErrorCode(w, http.StatusUnauthorized, "token_closed", "pintu token ujian masih ditutup oleh pengawas")
 			return
@@ -459,6 +463,8 @@ func (s *Server) handleJoinExamByToken(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, auth.ErrInvalidCredentials):
 			writeErrorCode(w, http.StatusUnauthorized, "invalid_token", "token ujian tidak ditemukan atau salah")
+		case errors.Is(err, auth.ErrExamTokenExpired):
+			writeErrorCode(w, http.StatusUnauthorized, "token_expired", "token ujian sudah kedaluwarsa, minta pengawas merilis token baru")
 		case errors.Is(err, auth.ErrExamTokenClosed):
 			writeErrorCode(w, http.StatusUnauthorized, "token_closed", "pintu token ujian masih ditutup oleh pengawas")
 		case errors.Is(err, store.ErrShiftNotOpen):
@@ -523,8 +529,9 @@ func (s *Server) handleProktorRelease(w http.ResponseWriter, r *http.Request) {
 }
 
 type examTokenRequest struct {
-	Active bool   `json:"active"`
-	Token  string `json:"token"`
+	Active     bool   `json:"active"`
+	Token      string `json:"token"`
+	TTLSeconds int64  `json:"ttl_seconds"`
 }
 
 func (s *Server) handleProktorExamToken(w http.ResponseWriter, r *http.Request) {
@@ -538,7 +545,8 @@ func (s *Server) handleProktorExamToken(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	if err := s.authSvc.SetExamTokenActive(r.Context(), examID, req.Active, req.Token); err != nil {
+	expiresAt, err := s.authSvc.SetExamTokenWithTTL(r.Context(), examID, req.Active, req.Token, req.TTLSeconds)
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "exam not found")
 			return
@@ -548,9 +556,17 @@ func (s *Server) handleProktorExamToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.examSvc.InvalidateExamCache(examID)
+	var remSec int64
+	if req.Active && expiresAt > 0 {
+		if d := expiresAt - time.Now().Unix(); d > 0 {
+			remSec = d
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"exam_id":      examID,
-		"token_active": req.Active,
+		"exam_id":                 examID,
+		"token_active":            req.Active,
+		"token_expires_at":        expiresAt,
+		"token_remaining_seconds": remSec,
 	})
 }
 

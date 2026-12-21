@@ -177,6 +177,7 @@ export function StandbyView({
                 role="alert"
                 className={`rounded-xl border px-4 py-3 text-sm ${
                   errorCode === 'token_closed' ||
+                  errorCode === 'token_expired' ||
                   errorCode === 'shift_not_open' ||
                   errorCode === 'exam_not_open'
                     ? 'border-warn-border bg-warn-soft text-warn'
@@ -184,13 +185,15 @@ export function StandbyView({
                 }`}
               >
                 <div className="font-bold">
-                  {errorCode === 'token_closed'
-                    ? 'Pintu Token Masih Tertutup'
-                    : errorCode === 'shift_not_open'
-                      ? 'Belum Memasuki Jadwal Sesi Anda'
-                      : errorCode === 'exam_not_open'
-                        ? 'Jadwal Ujian Belum Dibuka'
-                        : 'Token Ujian Tidak Valid'}
+                  {errorCode === 'token_expired'
+                    ? 'Token Ujian Sudah Kedaluwarsa'
+                    : errorCode === 'token_closed'
+                      ? 'Pintu Token Masih Tertutup'
+                      : errorCode === 'shift_not_open'
+                        ? 'Belum Memasuki Jadwal Sesi Anda'
+                        : errorCode === 'exam_not_open'
+                          ? 'Jadwal Ujian Belum Dibuka'
+                          : 'Token Ujian Tidak Valid'}
                 </div>
                 <div className="mt-0.5">{errorMsg}</div>
               </div>

@@ -80,6 +80,7 @@ export interface PanelExam {
   selesai: number;
   token: string;
   token_active: boolean;
+  token_expires_at?: number;
   aturan: string;
   anti_cheat?: AntiCheatConfig;
   shifts?: ExamShift[];
@@ -144,6 +145,8 @@ export interface MonitorResponse {
     durasi_menit: number;
     token: string;
     token_active: boolean;
+    token_expires_at?: number;
+    token_remaining_seconds?: number;
     shifts?: ExamShift[];
   };
   participants: MonitorParticipant[];
@@ -269,6 +272,7 @@ export const panelApi = {
     selesai: number;
     token?: string;
     token_active: boolean;
+    token_ttl_seconds?: number;
     aturan: string;
     anti_cheat?: AntiCheatConfig;
     shifts?: ExamShift[];
@@ -282,6 +286,7 @@ export const panelApi = {
       selesai: number;
       token?: string;
       token_active: boolean;
+      token_ttl_seconds?: number;
       aturan: string;
       anti_cheat?: AntiCheatConfig;
       shifts?: ExamShift[];
@@ -291,10 +296,15 @@ export const panelApi = {
     panelFetch<{ deleted: boolean }>(`/api/panel/exams/${examId}${force ? '?force=1' : ''}`, {
       method: 'DELETE',
     }),
-  setExamToken: (examId: number, active: boolean, token = '') =>
-    panelFetch<{ exam_id: number; token_active: boolean }>(`/api/proktor/exams/${examId}/token`, {
+  setExamToken: (examId: number, active: boolean, token = '', ttlSeconds = 180) =>
+    panelFetch<{
+      exam_id: number;
+      token_active: boolean;
+      token_expires_at: number;
+      token_remaining_seconds: number;
+    }>(`/api/proktor/exams/${examId}/token`, {
       method: 'POST',
-      body: { active, token },
+      body: { active, token, ttl_seconds: active ? ttlSeconds : 0 },
     }),
   getExamMonitor: (examId: number) =>
     panelFetch<MonitorResponse>(`/api/panel/exams/${examId}/monitor`),

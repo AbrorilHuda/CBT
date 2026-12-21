@@ -388,9 +388,10 @@ type panelExamReq struct {
 	DurasiMenit int                    `json:"durasi_menit"`
 	Mulai       int64                  `json:"mulai"`
 	Selesai     int64                  `json:"selesai"`
-	Token       string                 `json:"token"`
-	TokenActive bool                   `json:"token_active"`
-	Aturan      string                 `json:"aturan"`
+	Token           string                 `json:"token"`
+	TokenActive     bool                   `json:"token_active"`
+	TokenTTLSeconds int64                  `json:"token_ttl_seconds"`
+	Aturan          string                 `json:"aturan"`
 	AntiCheat   *store.AntiCheatConfig `json:"anti_cheat"`
 	Shifts      *[]store.ExamShift     `json:"shifts"`
 }
@@ -430,6 +431,9 @@ func (s *Server) handlePanelCreateExam(w http.ResponseWriter, r *http.Request) {
 	settingsJSON := store.MergeAntiCheatIntoSettings("", ac)
 	if req.Shifts != nil {
 		settingsJSON = store.MergeShiftsIntoSettings(settingsJSON, *req.Shifts)
+	}
+	if req.TokenActive && req.TokenTTLSeconds > 0 {
+		settingsJSON = store.MergeTokenExpiresAtIntoSettings(settingsJSON, time.Now().Unix()+req.TokenTTLSeconds)
 	}
 	ex, err := s.store.CreateExam(r.Context(), store.Exam{
 		Judul:        req.Judul,
@@ -496,6 +500,11 @@ func (s *Server) handlePanelUpdateExam(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Shifts != nil {
 		settingsJSON = store.MergeShiftsIntoSettings(settingsJSON, *req.Shifts)
+	}
+	if !req.TokenActive {
+		settingsJSON = store.MergeTokenExpiresAtIntoSettings(settingsJSON, 0)
+	} else if req.TokenTTLSeconds > 0 {
+		settingsJSON = store.MergeTokenExpiresAtIntoSettings(settingsJSON, time.Now().Unix()+req.TokenTTLSeconds)
 	}
 	ex, err := s.store.UpdateExam(r.Context(), store.Exam{
 		ID:           examID,
@@ -582,15 +591,24 @@ func (s *Server) handlePanelExamMonitor(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	tokExp := store.ParseTokenExpiresAt(ex.SettingsJSON)
+	var tokRem int64
+	if ex.TokenActive && tokExp > 0 {
+		if d := tokExp - nowUnix; d > 0 {
+			tokRem = d
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"exam": map[string]any{
-			"id":           ex.ID,
-			"judul":        ex.Judul,
-			"durasi_menit": ex.DurasiMenit,
-			"token":        ex.Token,
-			"token_active": ex.TokenActive,
-			"anti_cheat":   store.ParseAntiCheatConfig(ex.SettingsJSON),
-			"shifts":       store.ParseExamShifts(ex.SettingsJSON),
+			"id":                      ex.ID,
+			"judul":                   ex.Judul,
+			"durasi_menit":            ex.DurasiMenit,
+			"token":                   ex.Token,
+			"token_active":            ex.TokenActive,
+			"token_expires_at":        tokExp,
+			"token_remaining_seconds": tokRem,
+			"anti_cheat":              store.ParseAntiCheatConfig(ex.SettingsJSON),
+			"shifts":                  store.ParseExamShifts(ex.SettingsJSON),
 		},
 		"participants": rows,
 		"server_time":  nowUnix,

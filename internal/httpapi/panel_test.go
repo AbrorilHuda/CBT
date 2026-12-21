@@ -748,3 +748,91 @@ func TestStudentStandbyLoginAndJoinExamByToken(t *testing.T) {
 		t.Fatalf("expected standby /api/me after leave, got %d %s", recMe3.Code, recMe3.Body.String())
 	}
 }
+
+func TestProktorTokenExpiresAfter3Minutes(t *testing.T) {
+	env := setupTestEnv(t)
+	adminCookie := env.loginAdmin(t)
+
+	// Control auth clock deterministically
+	curTime := time.Now()
+	env.authSvc.SetNowFunc(func() time.Time { return curTime })
+
+	// 1. Proktor opens exam token with 180s (3 minutes) TTL
+	recOpen := httptest.NewRecorder()
+	reqOpen := httptest.NewRequest(
+		http.MethodPost,
+		fmt.Sprintf("/api/proktor/exams/%d/token", env.examID),
+		strings.NewReader(`{"active":true,"token":"TIM3MN","ttl_seconds":180}`),
+	)
+	reqOpen.AddCookie(adminCookie)
+	reqOpen.Header.Set("X-CAT-Client", "panel-test")
+	env.handler.ServeHTTP(recOpen, reqOpen)
+	if recOpen.Code != http.StatusOK {
+		t.Fatalf("open 3m token failed: %d %s", recOpen.Code, recOpen.Body.String())
+	}
+
+	// Student 1 & Student 2 log in to Standby mode
+	loginStandby := func(nis, dev string) *http.Cookie {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(
+			http.MethodPost,
+			"/api/login",
+			strings.NewReader(fmt.Sprintf(`{"nis":"%s","pin":"%s","device_id":"%s"}`, nis, env.pins[nis], dev)),
+		)
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("standby login %s failed: %d %s", nis, rec.Code, rec.Body.String())
+		}
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == "cat_session" {
+				return c
+			}
+		}
+		t.Fatalf("missing cookie for %s", nis)
+		return nil
+	}
+	c1 := loginStandby("NIS0001", "dev-t1")
+	c2 := loginStandby("NIS0002", "dev-t2")
+
+	// 2. At t + 170s (still within 3 min), Student 1 joins cleanly
+	curTime = curTime.Add(170 * time.Second)
+	recJ1 := httptest.NewRecorder()
+	reqJ1 := httptest.NewRequest(http.MethodPost, "/api/exams/join", strings.NewReader(`{"token_ujian":"TIM3MN"}`))
+	reqJ1.AddCookie(c1)
+	env.handler.ServeHTTP(recJ1, reqJ1)
+	if recJ1.Code != http.StatusOK {
+		t.Fatalf("expected Student 1 to join before 3m expiry, got %d %s", recJ1.Code, recJ1.Body.String())
+	}
+
+	// 3. At t + 185s (past 3 min!), Student 2 is REJECTED with 401 token_expired
+	curTime = curTime.Add(15 * time.Second)
+	recJ2 := httptest.NewRecorder()
+	reqJ2 := httptest.NewRequest(http.MethodPost, "/api/exams/join", strings.NewReader(`{"token_ujian":"TIM3MN"}`))
+	reqJ2.AddCookie(c2)
+	env.handler.ServeHTTP(recJ2, reqJ2)
+	if recJ2.Code != http.StatusUnauthorized || !strings.Contains(recJ2.Body.String(), "token_expired") {
+		t.Fatalf("expected 401 token_expired after 3 minutes, got %d %s", recJ2.Code, recJ2.Body.String())
+	}
+
+	// 4. Proktor releases a fresh 3-minute token -> Student 2 joins immediately!
+	recRenew := httptest.NewRecorder()
+	reqRenew := httptest.NewRequest(
+		http.MethodPost,
+		fmt.Sprintf("/api/proktor/exams/%d/token", env.examID),
+		strings.NewReader(`{"active":true,"token":"NEW3MN","ttl_seconds":180}`),
+	)
+	reqRenew.AddCookie(adminCookie)
+	reqRenew.Header.Set("X-CAT-Client", "panel-test")
+	env.handler.ServeHTTP(recRenew, reqRenew)
+	if recRenew.Code != http.StatusOK {
+		t.Fatalf("renew 3m token failed: %d %s", recRenew.Code, recRenew.Body.String())
+	}
+
+	recJ2New := httptest.NewRecorder()
+	reqJ2New := httptest.NewRequest(http.MethodPost, "/api/exams/join", strings.NewReader(`{"token_ujian":"NEW3MN"}`))
+	reqJ2New.AddCookie(c2)
+	env.handler.ServeHTTP(recJ2New, reqJ2New)
+	if recJ2New.Code != http.StatusOK {
+		t.Fatalf("expected Student 2 to join with renewed token, got %d %s", recJ2New.Code, recJ2New.Body.String())
+	}
+}

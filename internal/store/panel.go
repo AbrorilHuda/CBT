@@ -354,6 +354,7 @@ type PanelExamSummary struct {
 	Selesai              int64           `json:"selesai"`
 	Token                string          `json:"token"`
 	TokenActive          bool            `json:"token_active"`
+	TokenExpiresAt       int64           `json:"token_expires_at"`
 	Aturan               string          `json:"aturan"`
 	AntiCheat            AntiCheatConfig `json:"anti_cheat"`
 	Shifts               []ExamShift     `json:"shifts"`
@@ -396,6 +397,7 @@ func (s *Store) ListPanelExams(ctx context.Context) ([]PanelExamSummary, error) 
 			return nil, err
 		}
 		item.TokenActive = tokActive != 0
+		item.TokenExpiresAt = ParseTokenExpiresAt(settingsJSON)
 		item.AntiCheat = ParseAntiCheatConfig(settingsJSON)
 		item.Shifts = ParseExamShifts(settingsJSON)
 		out = append(out, item)

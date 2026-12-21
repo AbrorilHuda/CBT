@@ -689,26 +689,41 @@ func (s *Store) LogoutAuthSession(ctx context.Context, tokenHash string, userID 
 }
 
 func (s *Store) SetExamTokenActive(ctx context.Context, examID int64, active bool, newToken string) error {
+	return s.SetExamTokenWithExpiry(ctx, examID, active, newToken, 0)
+}
+
+// SetExamTokenWithExpiry updates an exam's token gate state, optional new token, and expiration timestamp (0 = no expiry).
+func (s *Store) SetExamTokenWithExpiry(ctx context.Context, examID int64, active bool, newToken string, expiresAt int64) error {
 	activeInt := 0
 	if active {
 		activeInt = 1
+	} else {
+		expiresAt = 0
 	}
 	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
-		var res sql.Result
-		var err error
-		if strings.TrimSpace(newToken) != "" {
-			res, err = tx.Exec(`UPDATE exams SET token_active = ?, token = ? WHERE id = ?`, activeInt, strings.ToUpper(strings.TrimSpace(newToken)), examID)
-		} else {
-			res, err = tx.Exec(`UPDATE exams SET token_active = ? WHERE id = ?`, activeInt, examID)
-		}
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
+		var curSettings string
+		qErr := tx.QueryRow(`SELECT settings_json FROM exams WHERE id = ?`, examID).Scan(&curSettings)
+		if errors.Is(qErr, sql.ErrNoRows) {
 			return OpError{Err: ErrNotFound}
 		}
-		return nil
+		if qErr != nil {
+			return qErr
+		}
+		nextSettings := MergeTokenExpiresAtIntoSettings(curSettings, expiresAt)
+
+		var err error
+		if strings.TrimSpace(newToken) != "" {
+			_, err = tx.Exec(
+				`UPDATE exams SET token_active = ?, token = ?, settings_json = ? WHERE id = ?`,
+				activeInt, strings.ToUpper(strings.TrimSpace(newToken)), nextSettings, examID,
+			)
+		} else {
+			_, err = tx.Exec(
+				`UPDATE exams SET token_active = ?, settings_json = ? WHERE id = ?`,
+				activeInt, nextSettings, examID,
+			)
+		}
+		return err
 	})
 }
 

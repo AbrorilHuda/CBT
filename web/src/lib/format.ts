@@ -63,6 +63,8 @@ export function friendlyErrorMessage(err: unknown): string {
       return 'Ujian belum dibuka atau waktu jendela ujian sudah berakhir. Hubungi pengawas ruang.';
     case 'token_closed':
       return 'Pintu token ujian masih ditutup oleh pengawas. Tunggu pengawas membuka pintu token.';
+    case 'token_expired':
+      return 'Masa berlaku token ujian telah habis. Minta pengawas ruang merilis atau mengacak token baru.';
     case 'shift_not_open':
       return err.message || 'Belum memasuki jadwal sesi ujian Anda. Hubungi pengawas ruang.';
     case 'session_not_ready':

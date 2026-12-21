@@ -33,6 +33,7 @@ var (
 	ErrSessionReleased    = errors.New("session_released")
 	ErrRateLimited        = errors.New("rate_limited")
 	ErrExamTokenClosed    = errors.New("exam_token_closed")
+	ErrExamTokenExpired   = errors.New("exam_token_expired")
 )
 
 type ServiceOptions struct {
@@ -249,6 +250,7 @@ func (s *Service) matchOpenExamByToken(ctx context.Context, user *store.User, ex
 	var matchedExam *store.Exam
 	var windowErr error
 	var tokenClosed bool
+	var tokenExpired bool
 	for i := range exams {
 		e := &exams[i]
 		// Always compare in constant time without short-circuiting the loop.
@@ -260,6 +262,10 @@ func (s *Service) matchOpenExamByToken(ctx context.Context, user *store.User, ex
 			tokenClosed = true
 			continue
 		}
+		if exp := store.ParseTokenExpiresAt(e.SettingsJSON); exp > 0 && nowUnix > exp {
+			tokenExpired = true
+			continue
+		}
 		if winErr := store.CheckExamAccessWindow(e.Mulai, e.Selesai, e.SettingsJSON, user.Sesi, nowUnix); winErr == nil {
 			matchedExam = e
 		} else {
@@ -269,6 +275,9 @@ func (s *Service) matchOpenExamByToken(ctx context.Context, user *store.User, ex
 	if matchedExam == nil {
 		if windowErr != nil {
 			return nil, windowErr
+		}
+		if tokenExpired {
+			return nil, ErrExamTokenExpired
 		}
 		if tokenClosed {
 			return nil, ErrExamTokenClosed
@@ -385,6 +394,17 @@ func (s *Service) ReleaseStudentSession(ctx context.Context, userID int64) (int6
 
 func (s *Service) SetExamTokenActive(ctx context.Context, examID int64, active bool, newToken string) error {
 	return s.store.SetExamTokenActive(ctx, examID, active, newToken)
+}
+
+func (s *Service) SetExamTokenWithTTL(ctx context.Context, examID int64, active bool, newToken string, ttlSeconds int64) (int64, error) {
+	var expiresAt int64
+	if active && ttlSeconds > 0 {
+		expiresAt = s.now().Unix() + ttlSeconds
+	}
+	if err := s.store.SetExamTokenWithExpiry(ctx, examID, active, newToken, expiresAt); err != nil {
+		return 0, err
+	}
+	return expiresAt, nil
 }
 
 // IsPanelStaff returns true for any non-student staff role allowed to log in to /panel.
