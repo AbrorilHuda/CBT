@@ -1,4 +1,4 @@
-# CAT Ainul Huda (CAT-AIDA)
+# CAT Ainul Huda (CAT-AIDA BETA)
 
 **CAT Ainul Huda** adalah sistem **Ujian Berbasis Komputer (Computer Assisted Test)** yang dirancang untuk **Pondok Pesantren Ainul Huda** dan berjalan **100% offline** di jaringan lokal/WiFi sekolah menggunakan **satu laptop Windows** sebagai server — tanpa internet, tanpa Docker, tanpa Redis, dan tanpa layanan eksternal.
 

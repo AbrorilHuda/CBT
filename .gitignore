@@ -22,3 +22,4 @@ crashcheck-*.log
 # Go test cache / coverage
 *.out
 *.test
+*.csv
