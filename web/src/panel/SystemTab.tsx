@@ -313,7 +313,11 @@ export function SystemTab({ isAdmin, overview, exams, onRefreshOverview }: Syste
                       <td>{formatBytes(b.size_bytes)}</td>
                       <td style={{ fontSize: '0.86rem', color: 'var(--ink-secondary)' }}>
                         {b.created_at > 0
-                          ? new Date(b.created_at * 1000).toLocaleString('id-ID')
+                          ? (() => {
+                              const d = new Date(b.created_at * 1000);
+                              const pad = (n: number) => String(n).padStart(2, '0');
+                              return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+                            })()
                           : '—'}
                       </td>
                       <td>

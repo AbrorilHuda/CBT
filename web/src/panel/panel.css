@@ -446,6 +446,50 @@
   color: var(--ink);
 }
 
+/* ---------- 24-Hour Date+Time Input (No AM/PM) ---------- */
+.dt24-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.dt24-date {
+  flex: 1 1 135px;
+  min-width: 130px;
+  min-height: 40px;
+  padding: 6px 8px;
+  font-size: 0.88rem;
+}
+
+.dt24-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.dt24-sel {
+  min-height: 40px;
+  padding: 6px 8px;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-size: 0.9rem;
+}
+
+.dt24-colon {
+  font-weight: 800;
+  font-family: var(--font-mono);
+  color: var(--ink-secondary);
+}
+
+.dt24-wrap.is-compact .dt24-date,
+.dt24-wrap.is-compact .dt24-sel {
+  min-height: 34px;
+  padding: 4px 7px;
+  font-size: 0.84rem;
+}
+
 @media (min-width: 720px) {
   .form-grid-2 {
     grid-template-columns: 1fr 1fr;

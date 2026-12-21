@@ -54,16 +54,11 @@ function parseStudentsText(
 }
 
 function formatShiftClockRange(sh: ExamShift): string {
-  try {
-    const start = new Date(sh.mulai * 1000);
-    const end = new Date(sh.selesai * 1000);
-    const fmt = (d: Date) =>
-      d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', hour12: false });
-    const base = `${fmt(start)} – ${fmt(end)}`;
-    return sh.label ? `${sh.label} (${base})` : base;
-  } catch {
-    return '';
-  }
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const start = new Date(sh.mulai * 1000);
+  const end = new Date(sh.selesai * 1000);
+  const base = `${pad(start.getHours())}:${pad(start.getMinutes())} – ${pad(end.getHours())}:${pad(end.getMinutes())}`;
+  return sh.label ? `${sh.label} (${base})` : base;
 }
 
 function downloadCardsCSV(cards: StudentCardPIN[], shiftTimeMap: Record<number, string>) {

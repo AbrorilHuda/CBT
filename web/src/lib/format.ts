@@ -31,13 +31,16 @@ export function formatBytes(bytes: number): string {
 
 export function formatExamWindow(mulaiUnix: number, selesaiUnix: number): string {
   try {
-    const fmt = new Intl.DateTimeFormat('id-ID', {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const fmtDate = new Intl.DateTimeFormat('id-ID', {
       day: '2-digit',
       month: 'short',
-      hour: '2-digit',
-      minute: '2-digit',
     });
-    return `${fmt.format(new Date(mulaiUnix * 1000))} – ${fmt.format(new Date(selesaiUnix * 1000))}`;
+    const d1 = new Date(mulaiUnix * 1000);
+    const d2 = new Date(selesaiUnix * 1000);
+    const t1 = `${pad(d1.getHours())}:${pad(d1.getMinutes())}`;
+    const t2 = `${pad(d2.getHours())}:${pad(d2.getMinutes())}`;
+    return `${fmtDate.format(d1)} ${t1} – ${fmtDate.format(d2)} ${t2}`;
   } catch {
     return '-';
   }

@@ -50,15 +50,9 @@ function violationKindLabel(kind: string): string {
 
 function formatClock(unixSec: number): string {
   if (!unixSec) return '—';
-  try {
-    return new Date(unixSec * 1000).toLocaleTimeString('id-ID', {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
-  } catch {
-    return '—';
-  }
+  const d = new Date(unixSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 function isJoinedExam(p: MonitorParticipant): boolean {
@@ -545,16 +539,11 @@ export function MonitorTab({
                     }}
                   >
                     {monitor.exam.shifts.map((sh) => {
-                      const sStr = new Date(sh.mulai * 1000).toLocaleTimeString('id-ID', {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        hour12: false,
-                      });
-                      const eStr = new Date(sh.selesai * 1000).toLocaleTimeString('id-ID', {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        hour12: false,
-                      });
+                      const pad = (n: number) => String(n).padStart(2, '0');
+                      const d1 = new Date(sh.mulai * 1000);
+                      const d2 = new Date(sh.selesai * 1000);
+                      const sStr = `${pad(d1.getHours())}:${pad(d1.getMinutes())}`;
+                      const eStr = `${pad(d2.getHours())}:${pad(d2.getMinutes())}`;
                       return (
                         <button
                           key={sh.sesi}

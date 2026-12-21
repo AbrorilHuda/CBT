@@ -3,6 +3,7 @@ import { MathContent } from '../components/MathContent';
 import { formatExamWindow } from '../lib/format';
 import type { AntiCheatConfig, ExamShift } from '../types';
 import { panelApi, type PanelExam, type PanelQuestion } from './panelApi';
+import { DateTime24Input } from './DateTime24Input';
 import { RichTextEditor } from './RichTextEditor';
 
 const DEFAULT_ANTICHEAT: AntiCheatConfig = {
@@ -687,24 +688,12 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
 
               <div className="form-grid-2">
                 <div className="field">
-                  <label>Jadwal Dibuka</label>
-                  <input
-                    className="input"
-                    type="datetime-local"
-                    value={exMulai}
-                    onChange={(e) => setExMulai(e.target.value)}
-                    required
-                  />
+                  <label>Jadwal Dibuka (24 Jam)</label>
+                  <DateTime24Input value={exMulai} onChange={setExMulai} required />
                 </div>
                 <div className="field">
-                  <label>Jadwal Ditutup</label>
-                  <input
-                    className="input"
-                    type="datetime-local"
-                    value={exSelesai}
-                    onChange={(e) => setExSelesai(e.target.value)}
-                    required
-                  />
+                  <label>Jadwal Ditutup (24 Jam)</label>
+                  <DateTime24Input value={exSelesai} onChange={setExSelesai} required />
                 </div>
               </div>
 
@@ -843,37 +832,33 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                           </div>
                           <div className="form-grid-2" style={{ gap: 8 }}>
                             <div className="field">
-                              <label style={{ fontSize: '0.76rem' }}>Mulai Sesi {sh.sesi}</label>
-                              <input
-                                className="input"
-                                style={{ minHeight: 34, fontSize: '0.84rem' }}
-                                type="datetime-local"
+                              <label style={{ fontSize: '0.76rem' }}>Mulai Sesi {sh.sesi} (24 Jam)</label>
+                              <DateTime24Input
+                                compact
+                                required
                                 value={sh.mulai}
-                                onChange={(e) =>
+                                onChange={(val) =>
                                   setExShifts((prev) =>
                                     prev.map((item, i) =>
-                                      i === idx ? { ...item, mulai: e.target.value } : item,
+                                      i === idx ? { ...item, mulai: val } : item,
                                     ),
                                   )
                                 }
-                                required
                               />
                             </div>
                             <div className="field">
-                              <label style={{ fontSize: '0.76rem' }}>Selesai Sesi {sh.sesi}</label>
-                              <input
-                                className="input"
-                                style={{ minHeight: 34, fontSize: '0.84rem' }}
-                                type="datetime-local"
+                              <label style={{ fontSize: '0.76rem' }}>Selesai Sesi {sh.sesi} (24 Jam)</label>
+                              <DateTime24Input
+                                compact
+                                required
                                 value={sh.selesai}
-                                onChange={(e) =>
+                                onChange={(val) =>
                                   setExShifts((prev) =>
                                     prev.map((item, i) =>
-                                      i === idx ? { ...item, selesai: e.target.value } : item,
+                                      i === idx ? { ...item, selesai: val } : item,
                                     ),
                                   )
                                 }
-                                required
                               />
                             </div>
                           </div>
