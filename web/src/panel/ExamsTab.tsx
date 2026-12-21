@@ -2,11 +2,18 @@ import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } fr
 import { MathContent } from '../components/MathContent';
 import { formatExamWindow } from '../lib/format';
 import { panelApi, type PanelExam, type PanelQuestion } from './panelApi';
+import { RichTextEditor } from './RichTextEditor';
 
 interface ExamsTabProps {
   exams: PanelExam[];
   isAdmin: boolean;
   onRefreshExams: () => Promise<void>;
+}
+
+interface OptionDraft {
+  kode: string;
+  teks: string; // clean readable text (no HTML tags!)
+  imageUrl: string; // optional /media/... image attached to this option
 }
 
 function toDatetimeLocalValue(unixSec: number): string {
@@ -20,7 +27,40 @@ function fromDatetimeLocalValue(val: string, fallbackUnix: number): number {
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : fallbackUnix;
 }
 
-const DEFAULT_OPTS = ['A', 'B', 'C', 'D', 'E'].map((kode) => ({ kode, teks: '' }));
+/**
+ * Splits a stored option HTML string into clean plain text + optional inline /media/... image URL,
+ * so non-IT teachers never have to look at <p> or <img> tags when editing options.
+ */
+function parseOptionForEditor(kode: string, rawHtml: string): OptionDraft {
+  if (!rawHtml) return { kode, teks: '', imageUrl: '' };
+  const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+  const img = doc.querySelector('img');
+  let imageUrl = '';
+  if (img) {
+    const src = img.getAttribute('src') || '';
+    if (src.startsWith('/media/')) imageUrl = src;
+    img.remove();
+  }
+  const plain = (doc.body.textContent || '').trim();
+  return { kode, teks: plain, imageUrl };
+}
+
+function serializeOptionToHTML(draft: OptionDraft): string {
+  const escapedText = draft.teks
+    .trim()
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  const parts: string[] = [];
+  if (escapedText) parts.push(`<p>${escapedText}</p>`);
+  if (draft.imageUrl) {
+    parts.push(`<p><img src="${draft.imageUrl}" alt="Pilihan ${draft.kode}"></p>`);
+  }
+  return parts.join('');
+}
+
+const EMPTY_OPTIONS = (): OptionDraft[] =>
+  ['A', 'B', 'C', 'D', 'E'].map((kode) => ({ kode, teks: '', imageUrl: '' }));
 
 export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
   const [activeExam, setActiveExam] = useState<PanelExam | null>(null);
@@ -41,18 +81,20 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
   const [exAturan, setExAturan] = useState('');
   const [savingExam, setSavingExam] = useState(false);
 
-  // Question form modal
+  // Question form modal (zero-HTML visual UX!)
   const [qModalOpen, setQModalOpen] = useState(false);
   const [editingQ, setEditingQ] = useState<PanelQuestion | null>(null);
   const [qTipe, setQTipe] = useState<'pilihan_ganda' | 'esai'>('pilihan_ganda');
   const [qIsi, setQIsi] = useState('');
-  const [qOpsi, setQOpsi] = useState<{ kode: string; teks: string }[]>(DEFAULT_OPTS);
+  const [qOpsi, setQOpsi] = useState<OptionDraft[]>(EMPTY_OPTIONS);
   const [qKunci, setQKunci] = useState('A');
   const [qPoin, setQPoin] = useState(2.5);
   const [qGroup, setQGroup] = useState('');
   const [qMedia, setQMedia] = useState('');
-  const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [showAdvancedGroup, setShowAdvancedGroup] = useState(false);
+  const [uploadingMedia, setUploadingMedia] = useState('');
   const [savingQ, setSavingQ] = useState(false);
+  const [qFormErr, setQFormErr] = useState('');
 
   const loadQuestions = useCallback(async (examId: number) => {
     setLoadingQ(true);
@@ -142,7 +184,12 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
       await onRefreshExams();
     } catch (err) {
       const m = err instanceof Error ? err.message : '';
-      if (m.includes('sesi') && window.confirm(`${m}\n\nYakin ingin tetap menghapus paksa termasuk semua sesi & jawaban peserta?`)) {
+      if (
+        m.includes('sesi') &&
+        window.confirm(
+          `${m}\n\nYakin ingin tetap menghapus paksa termasuk semua sesi & jawaban peserta?`,
+        )
+      ) {
         await panelApi.deleteExam(ex.id, true);
         setMsg(`Ujian "${ex.judul}" dihapus permanen.`);
         if (activeExam?.id === ex.id) setActiveExam(null);
@@ -156,12 +203,14 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
   const openCreateQuestion = () => {
     setEditingQ(null);
     setQTipe('pilihan_ganda');
-    setQIsi('<p></p>');
-    setQOpsi(DEFAULT_OPTS.map((o) => ({ ...o })));
+    setQIsi('');
+    setQOpsi(EMPTY_OPTIONS());
     setQKunci('A');
     setQPoin(2.5);
     setQGroup('');
     setQMedia('');
+    setShowAdvancedGroup(false);
+    setQFormErr('');
     setQModalOpen(true);
   };
 
@@ -169,71 +218,89 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
     setEditingQ(q);
     setQTipe(q.tipe === 'esai' ? 'esai' : 'pilihan_ganda');
     setQIsi(q.isi);
-    const existingOpts = Array.isArray(q.opsi) && q.opsi.length > 0 ? q.opsi : DEFAULT_OPTS;
+    const byCode = new Map((Array.isArray(q.opsi) ? q.opsi : []).map((o) => [o.kode.toUpperCase(), o.teks]));
     setQOpsi(
-      ['A', 'B', 'C', 'D', 'E'].map((kode, idx) => ({
-        kode,
-        teks: existingOpts[idx]?.teks ?? '',
-      })),
+      ['A', 'B', 'C', 'D', 'E'].map((kode) => parseOptionForEditor(kode, byCode.get(kode) || '')),
     );
     setQKunci(q.kunci || (q.tipe === 'esai' ? '' : 'A'));
     setQPoin(q.poin || 1);
     setQGroup(q.group_id || '');
     setQMedia(q.media || '');
+    setShowAdvancedGroup(Boolean(q.group_id));
+    setQFormErr('');
     setQModalOpen(true);
   };
 
   const handleUploadImage = async (
     e: ChangeEvent<HTMLInputElement>,
-    target: 'media' | 'isi' | number,
+    target: 'media' | number,
   ) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    setUploadingMedia(true);
-    setErrMsg('');
+    setUploadingMedia(String(target));
+    setQFormErr('');
     try {
       const uploaded = await panelApi.uploadMedia(file);
       if (target === 'media') {
         setQMedia(uploaded.name);
-      } else if (target === 'isi') {
-        setQIsi((prev) => `${prev}\n<p><img src="${uploaded.url}" alt="Gambar soal"></p>`);
       } else {
         setQOpsi((prev) =>
-          prev.map((o, idx) =>
-            idx === target
-              ? { ...o, teks: `${o.teks} <img src="${uploaded.url}" alt="Pilihan ${o.kode}">` }
-              : o,
-          ),
+          prev.map((o, idx) => (idx === target ? { ...o, imageUrl: uploaded.url } : o)),
         );
       }
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : 'Gagal mengunggah gambar');
+      setQFormErr(err instanceof Error ? err.message : 'Gagal mengunggah gambar');
     } finally {
-      setUploadingMedia(false);
+      setUploadingMedia('');
     }
   };
 
   const handleSaveQuestion = async (e: FormEvent) => {
     e.preventDefault();
     if (!activeExam) return;
+    setQFormErr('');
+
+    const plainCheck = new DOMParser()
+      .parseFromString(qIsi, 'text/html')
+      .body.textContent?.trim();
+    if (!plainCheck && !qIsi.includes('<img')) {
+      setQFormErr('Silakan ketik pertanyaan soal terlebih dahulu.');
+      return;
+    }
+
+    const serializedOpts =
+      qTipe === 'pilihan_ganda'
+        ? qOpsi
+            .filter((o) => o.teks.trim().length > 0 || o.imageUrl !== '')
+            .map((o) => ({ kode: o.kode, teks: serializeOptionToHTML(o) }))
+        : [];
+
+    if (qTipe === 'pilihan_ganda') {
+      if (serializedOpts.length < 2) {
+        setQFormErr('Isi minimal 2 pilihan jawaban (misal A dan B).');
+        return;
+      }
+      if (!serializedOpts.some((o) => o.kode === qKunci)) {
+        setQFormErr(`Pilihan ${qKunci} masih kosong. Pilih kunci jawaban dari opsi yang sudah terisi.`);
+        return;
+      }
+    }
+
     setSavingQ(true);
     setErrMsg('');
     setMsg('');
 
-    const cleanOpts =
-      qTipe === 'pilihan_ganda'
-        ? qOpsi.filter((o) => o.teks.trim().length > 0)
-        : [];
     const payload = {
       tipe: qTipe,
-      isi: qIsi,
-      opsi: cleanOpts,
+      isi: qIsi.includes('<') ? qIsi : `<p>${qIsi}</p>`,
+      opsi: serializedOpts,
       kunci: qKunci,
       poin: Number(qPoin) || 1,
       group_id: qGroup.trim(),
       media: qMedia.trim(),
     };
+
     try {
       if (editingQ) {
         await panelApi.updateQuestion(editingQ.id, payload);
@@ -245,7 +312,7 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
       setQModalOpen(false);
       await Promise.all([loadQuestions(activeExam.id), onRefreshExams()]);
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : 'Gagal menyimpan soal');
+      setQFormErr(err instanceof Error ? err.message : 'Gagal menyimpan soal');
     } finally {
       setSavingQ(false);
     }
@@ -269,18 +336,22 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
           <h1>{activeExam ? `Bank Soal — ${activeExam.judul}` : 'Ujian & Bank Soal'}</h1>
           <p className="panel-section-sub">
             {activeExam
-              ? 'Kelola soal pilihan ganda, esai, rumus TeX, dan gambar (otomatis disanitasi server).'
-              : 'Buat jadwal ujian, atur durasi & peraturan, lalu isi bank soalnya.'}
+              ? 'Tambahkan soal pilihan ganda atau esai dengan mudah — cukup ketik seperti di Word.'
+              : 'Buat jadwal ujian, atur durasi & petunjuk, lalu isi bank soalnya.'}
           </p>
         </div>
         <div className="toolbar-row">
           {activeExam ? (
             <>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setActiveExam(null)}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setActiveExam(null)}
+              >
                 ← Daftar Ujian
               </button>
               <button type="button" className="btn btn-primary btn-sm" onClick={openCreateQuestion}>
-                + Tambah Soal
+                + Tambah Soal Baru
               </button>
             </>
           ) : (
@@ -303,7 +374,7 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                   <th>Judul Ujian</th>
                   <th>Durasi</th>
                   <th>Jendela Waktu</th>
-                  <th>Token</th>
+                  <th>Status Pintu</th>
                   <th>Jumlah Soal</th>
                   <th>Aksi</th>
                 </tr>
@@ -346,7 +417,7 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                             className="btn btn-primary btn-sm"
                             onClick={() => setActiveExam(ex)}
                           >
-                            Bank Soal
+                            Kelola Soal
                           </button>
                           <button
                             type="button"
@@ -380,7 +451,9 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
           ) : questions.length === 0 ? (
             <div className="panel-card">
               <div className="alert alert-info">
-                <span>Belum ada soal pada ujian ini. Klik <strong>+ Tambah Soal</strong> di kanan atas.</span>
+                <span>
+                  Belum ada soal pada ujian ini. Klik tombol <strong>+ Tambah Soal Baru</strong> di kanan atas.
+                </span>
               </div>
             </div>
           ) : (
@@ -394,12 +467,14 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                     </span>
                     <span className="badge">{q.poin} poin</span>
                     {q.group_id && <span className="badge badge-warn">Wacana: {q.group_id}</span>}
-                    {q.tipe !== 'esai' && (
-                      <span className="badge badge-ok">Kunci: {q.kunci}</span>
-                    )}
+                    {q.tipe !== 'esai' && <span className="badge badge-ok">Kunci: {q.kunci}</span>}
                   </div>
                   <div className="toolbar-row" style={{ gap: 6 }}>
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEditQuestion(q)}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => openEditQuestion(q)}
+                    >
                       Edit
                     </button>
                     <button
@@ -416,7 +491,14 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                   <img
                     src={`/media/${q.media}`}
                     alt="Media soal"
-                    style={{ maxHeight: 160, maxWidth: '100%', objectFit: 'contain', alignSelf: 'flex-start', borderRadius: 8, border: '1px solid var(--border)' }}
+                    style={{
+                      maxHeight: 160,
+                      maxWidth: '100%',
+                      objectFit: 'contain',
+                      alignSelf: 'flex-start',
+                      borderRadius: 8,
+                      border: '1px solid var(--border)',
+                    }}
                   />
                 )}
 
@@ -456,11 +538,18 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
 
       {/* Exam Create/Edit Modal */}
       {examModalOpen && (
-        <div className="overlay-backdrop is-centered" onClick={() => !savingExam && setExamModalOpen(false)}>
-          <div className="modal-card" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
+        <div
+          className="overlay-backdrop is-centered"
+          onClick={() => !savingExam && setExamModalOpen(false)}
+        >
+          <div className="modal-card" style={{ maxWidth: 580 }} onClick={(e) => e.stopPropagation()}>
             <div className="drawer-header">
               <h3>{editingExam ? 'Edit Pengaturan Ujian' : 'Buat Ujian Baru'}</h3>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setExamModalOpen(false)}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setExamModalOpen(false)}
+              >
                 Tutup
               </button>
             </div>
@@ -471,14 +560,14 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                   className="input"
                   value={exJudul}
                   onChange={(e) => setExJudul(e.target.value)}
-                  placeholder="Contoh: PAS Matematika Kelas IX"
+                  placeholder="Contoh: PAS Fiqih Kelas IX"
                   required
                 />
               </div>
 
               <div className="form-grid-2">
                 <div className="field">
-                  <label>Durasi (Menit)</label>
+                  <label>Durasi Pengerjaan (Menit)</label>
                   <input
                     className="input"
                     type="number"
@@ -491,7 +580,7 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                 </div>
                 {isAdmin && (
                   <div className="field">
-                    <label>Token Ujian (kosong = acak otomatis)</label>
+                    <label>Token Ujian (kosong = otomatis)</label>
                     <input
                       className="input input-code"
                       value={exToken}
@@ -505,7 +594,7 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
 
               <div className="form-grid-2">
                 <div className="field">
-                  <label>Jendela Dibuka</label>
+                  <label>Jadwal Dibuka</label>
                   <input
                     className="input"
                     type="datetime-local"
@@ -515,7 +604,7 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                   />
                 </div>
                 <div className="field">
-                  <label>Jendela Ditutup</label>
+                  <label>Jadwal Ditutup</label>
                   <input
                     className="input"
                     type="datetime-local"
@@ -538,16 +627,24 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
               )}
 
               <div className="field">
-                <label>Aturan &amp; Petunjuk Ujian (boleh HTML sederhana)</label>
-                <textarea
-                  className="textarea-input"
+                <label>Aturan &amp; Petunjuk untuk Santri</label>
+                <RichTextEditor
                   value={exAturan}
-                  onChange={(e) => setExAturan(e.target.value)}
+                  onChange={setExAturan}
+                  placeholder="Tulis petunjuk ujian di sini..."
+                  minHeight={95}
+                  allowImages={false}
+                  allowMath={false}
+                  allowTable={false}
                 />
               </div>
 
               <div className="modal-actions">
-                <button type="button" className="btn btn-secondary" onClick={() => setExamModalOpen(false)}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setExamModalOpen(false)}
+                >
                   Batal
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={savingExam}>
@@ -559,175 +656,279 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
         </div>
       )}
 
-      {/* Question Create/Edit Modal */}
+      {/* Friendly Zero-HTML Question Create/Edit Modal */}
       {qModalOpen && (
-        <div className="overlay-backdrop is-centered" onClick={() => !savingQ && setQModalOpen(false)}>
-          <div className="modal-card" style={{ maxWidth: 680 }} onClick={(e) => e.stopPropagation()}>
+        <div
+          className="overlay-backdrop is-centered"
+          onClick={() => !savingQ && setQModalOpen(false)}
+        >
+          <div className="modal-card" style={{ maxWidth: 720 }} onClick={(e) => e.stopPropagation()}>
             <div className="drawer-header">
-              <h3>{editingQ ? 'Edit Soal' : 'Tambah Soal Baru'}</h3>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setQModalOpen(false)}>
+              <div>
+                <h3 style={{ margin: 0 }}>{editingQ ? 'Edit Soal' : 'Tambah Soal Baru'}</h3>
+                <span style={{ fontSize: '0.82rem', color: 'var(--ink-muted)' }}>
+                  Ketik langsung seperti di Word — tidak perlu menulis kode apa pun.
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setQModalOpen(false)}
+              >
                 Tutup
               </button>
             </div>
-            <form onSubmit={handleSaveQuestion} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div className="form-grid-2">
-                <div className="field">
-                  <label>Tipe Soal</label>
-                  <select
-                    className="select-input"
-                    value={qTipe}
-                    onChange={(e) => setQTipe(e.target.value === 'esai' ? 'esai' : 'pilihan_ganda')}
-                  >
-                    <option value="pilihan_ganda">Pilihan Ganda</option>
-                    <option value="esai">Esai (Koreksi Guru)</option>
-                  </select>
-                </div>
-                <div className="form-grid-2">
-                  <div className="field">
-                    <label>Poin</label>
-                    <input
-                      className="input"
-                      type="number"
-                      step="0.5"
-                      min="0.5"
-                      value={qPoin}
-                      onChange={(e) => setQPoin(Number(e.target.value))}
-                      required
-                    />
-                  </div>
-                  <div className="field">
-                    <label>Blok Wacana (opsional)</label>
-                    <input
-                      className="input"
-                      value={qGroup}
-                      onChange={(e) => setQGroup(e.target.value)}
-                      placeholder="mis. wacana-1"
-                    />
-                  </div>
-                </div>
-              </div>
 
-              <div className="field">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                  <label>Isi Soal (mendukung HTML &amp; rumus TeX `\( ... \)`)</label>
-                  <div className="toolbar-row" style={{ gap: 4 }}>
+            {qFormErr && (
+              <div className="alert alert-error" role="alert">
+                <span>{qFormErr}</span>
+              </div>
+            )}
+
+            <form
+              onSubmit={handleSaveQuestion}
+              style={{ display: 'flex', flexDirection: 'column', gap: 16 }}
+            >
+              {/* Step 1: Tipe Soal & Bobot Nilai */}
+              <div className="form-grid-2" style={{ alignItems: 'end' }}>
+                <div className="field">
+                  <label>1. Pilih Jenis Soal</label>
+                  <div className="type-toggle-row">
                     <button
                       type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => setQIsi((p) => `${p} \\(x^2 + y^2\\)`)}
+                      className={`type-toggle-btn ${qTipe === 'pilihan_ganda' ? 'is-active' : ''}`}
+                      onClick={() => {
+                        setQTipe('pilihan_ganda');
+                        if (!['A', 'B', 'C', 'D', 'E'].includes(qKunci)) setQKunci('A');
+                      }}
                     >
-                      + Rumus TeX
+                      Pilihan Ganda
                     </button>
-                    <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
-                      {uploadingMedia ? 'Mengunggah...' : '+ Sisip Gambar'}
-                      <input
-                        type="file"
-                        accept=".webp,.png,.jpg,.jpeg,.gif"
-                        style={{ display: 'none' }}
-                        onChange={(e) => void handleUploadImage(e, 'isi')}
-                      />
-                    </label>
+                    <button
+                      type="button"
+                      className={`type-toggle-btn ${qTipe === 'esai' ? 'is-active' : ''}`}
+                      onClick={() => setQTipe('esai')}
+                    >
+                      Esai / Uraian
+                    </button>
                   </div>
                 </div>
-                <textarea
-                  className="textarea-input"
-                  value={qIsi}
-                  onChange={(e) => setQIsi(e.target.value)}
-                  required
-                />
-                {qIsi.trim() && (
-                  <div className="preview-box">
-                    <div style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--ink-muted)', marginBottom: 4 }}>
-                      PRATINJAU TAMPILAN MURID:
-                    </div>
-                    <MathContent html={qIsi} />
-                  </div>
-                )}
-              </div>
 
-              <div className="field">
-                <label>Gambar Utama Soal (opsional)</label>
-                <div className="toolbar-row">
+                <div className="field">
+                  <label htmlFor="q-poin">Bobot Nilai (Poin)</label>
                   <input
+                    id="q-poin"
                     className="input"
-                    style={{ flex: 1, minHeight: 40 }}
-                    value={qMedia}
-                    onChange={(e) => setQMedia(e.target.value)}
-                    placeholder="Nama berkas di /media/ atau unggah"
+                    style={{ minHeight: 42 }}
+                    type="number"
+                    step="0.5"
+                    min="0.5"
+                    value={qPoin}
+                    onChange={(e) => setQPoin(Number(e.target.value))}
+                    required
                   />
-                  <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
-                    Unggah Gambar
-                    <input
-                      type="file"
-                      accept=".webp,.png,.jpg,.jpeg,.gif"
-                      style={{ display: 'none' }}
-                      onChange={(e) => void handleUploadImage(e, 'media')}
-                    />
-                  </label>
                 </div>
               </div>
 
-              {qTipe === 'pilihan_ganda' ? (
-                <>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <label style={{ fontWeight: 700, fontSize: '0.88rem' }}>
-                      Pilihan Jawaban (minimal 2 terisi)
-                    </label>
-                    {qOpsi.map((o, idx) => (
-                      <div key={o.kode} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                        <strong style={{ width: 22 }}>{o.kode}.</strong>
-                        <input
-                          className="input"
-                          style={{ minHeight: 40, flex: 1 }}
-                          value={o.teks}
-                          placeholder={`Teks pilihan ${o.kode} (boleh HTML/TeX)`}
-                          onChange={(e) =>
-                            setQOpsi((prev) =>
-                              prev.map((item, i) => (i === idx ? { ...item, teks: e.target.value } : item)),
-                            )
-                          }
-                        />
-                        <label className="btn btn-secondary btn-sm" title="Sisipkan gambar ke pilihan" style={{ cursor: 'pointer' }}>
-                          Img
+              {/* Step 2: Pertanyaan Soal (Word-like editor) */}
+              <div className="field">
+                <label>2. Tulis Pertanyaan Soal</label>
+                <RichTextEditor
+                  value={qIsi}
+                  onChange={setQIsi}
+                  placeholder="Ketik pertanyaan di sini... (gunakan tombol di atas untuk huruf tebal, tabel, gambar, atau rumus)"
+                  minHeight={130}
+                />
+              </div>
+
+              {/* Optional Main Question Image (Visual Card — no file path typing!) */}
+              <div className="media-upload-box">
+                {qMedia ? (
+                  <div className="media-preview-row">
+                    <img
+                      src={`/media/${qMedia}`}
+                      alt="Gambar utama soal"
+                      className="media-thumb-lg"
+                    />
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <strong style={{ fontSize: '0.88rem' }}>Gambar Utama Soal Terpasang</strong>
+                      <div className="toolbar-row" style={{ gap: 6 }}>
+                        <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
+                          Ganti Gambar
                           <input
                             type="file"
                             accept=".webp,.png,.jpg,.jpeg,.gif"
                             style={{ display: 'none' }}
-                            onChange={(e) => void handleUploadImage(e, idx)}
+                            onChange={(e) => void handleUploadImage(e, 'media')}
                           />
                         </label>
+                        <button
+                          type="button"
+                          className="btn btn-danger-outline btn-sm"
+                          onClick={() => setQMedia('')}
+                        >
+                          Hapus Gambar
+                        </button>
                       </div>
-                    ))}
+                    </div>
                   </div>
-                  <div className="field">
-                    <label>Kunci Jawaban Benar</label>
-                    <select className="select-input" value={qKunci} onChange={(e) => setQKunci(e.target.value)}>
-                      {['A', 'B', 'C', 'D', 'E'].map((k) => (
-                        <option key={k} value={k}>
-                          Pilihan {k}
-                        </option>
-                      ))}
-                    </select>
+                ) : (
+                  <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
+                    <div>
+                      <strong style={{ fontSize: '0.88rem' }}>Gambar Soal (Opsional)</strong>
+                      <div style={{ fontSize: '0.8rem', color: 'var(--ink-muted)' }}>
+                        Tambahkan gambar diagram/foto di atas soal (JPG, PNG, atau WebP, maks. 2 MB).
+                      </div>
+                    </div>
+                    <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
+                      {uploadingMedia === 'media' ? 'Mengunggah...' : '+ Pilih Gambar'}
+                      <input
+                        type="file"
+                        accept=".webp,.png,.jpg,.jpeg,.gif"
+                        style={{ display: 'none' }}
+                        onChange={(e) => void handleUploadImage(e, 'media')}
+                      />
+                    </label>
                   </div>
-                </>
+                )}
+              </div>
+
+              {/* Step 3: Pilihan Jawaban + Klik Kunci Langsung OR Rubrik Esai */}
+              {qTipe === 'pilihan_ganda' ? (
+                <div className="field">
+                  <label>3. Isi Pilihan Jawaban &amp; Klik Huruf Jawaban yang Benar</label>
+                  <span className="field-hint" style={{ marginBottom: 4 }}>
+                    Klik lingkaran huruf <strong>A–E</strong> di sebelah kiri untuk menandai kunci jawaban benar (berwarna hijau). Pilihan D atau E boleh dikosongkan jika hanya memakai 3–4 opsi.
+                  </span>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    {qOpsi.map((o, idx) => {
+                      const isCorrect = qKunci === o.kode;
+                      return (
+                        <div
+                          key={o.kode}
+                          className={`option-editor-row ${isCorrect ? 'is-correct' : ''}`}
+                        >
+                          <button
+                            type="button"
+                            className={`key-pick-btn ${isCorrect ? 'is-correct' : ''}`}
+                            title={`Tandai ${o.kode} sebagai jawaban benar`}
+                            onClick={() => setQKunci(o.kode)}
+                          >
+                            {o.kode}
+                          </button>
+
+                          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                              <input
+                                className="input"
+                                style={{ minHeight: 42, flex: 1 }}
+                                value={o.teks}
+                                placeholder={`Ketik jawaban pilihan ${o.kode}...`}
+                                onChange={(e) =>
+                                  setQOpsi((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, teks: e.target.value } : item,
+                                    ),
+                                  )
+                                }
+                              />
+                              <label
+                                className="btn btn-secondary btn-sm"
+                                title="Tambahkan gambar ke pilihan ini"
+                                style={{ cursor: 'pointer', flexShrink: 0 }}
+                              >
+                                {uploadingMedia === String(idx) ? '...' : '+ Foto'}
+                                <input
+                                  type="file"
+                                  accept=".webp,.png,.jpg,.jpeg,.gif"
+                                  style={{ display: 'none' }}
+                                  onChange={(e) => void handleUploadImage(e, idx)}
+                                />
+                              </label>
+                            </div>
+
+                            {o.imageUrl && (
+                              <div className="option-img-chip">
+                                <img src={o.imageUrl} alt={`Gambar pilihan ${o.kode}`} />
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  onClick={() =>
+                                    setQOpsi((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, imageUrl: '' } : item,
+                                      ),
+                                    )
+                                  }
+                                >
+                                  Hapus Foto
+                                </button>
+                              </div>
+                            )}
+
+                            {isCorrect && (
+                              <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--ok)' }}>
+                                ✓ Ditandai sebagai Kunci Jawaban Benar
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               ) : (
                 <div className="field">
-                  <label>Rubrik / Kunci Penilaian Guru (tidak pernah dikirim ke murid)</label>
+                  <label>3. Panduan / Kunci Penilaian Guru (Opsional)</label>
                   <textarea
                     className="textarea-input"
                     value={qKunci}
                     onChange={(e) => setQKunci(e.target.value)}
-                    placeholder="Poin-poin penting yang harus ada pada jawaban santri..."
+                    placeholder="Tulis poin-poin jawaban yang diharapkan sebagai acuan saat mengoreksi esai (tidak pernah dilihat santri)..."
                   />
                 </div>
               )}
 
+              {/* Progressive Disclosure for Kelompok Wacana */}
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ paddingLeft: 4 }}
+                  onClick={() => setShowAdvancedGroup((v) => !v)}
+                >
+                  {showAdvancedGroup
+                    ? '▾ Sembunyikan Pengelompokan Wacana'
+                    : '▸ Soal ini bagian dari satu bacaan / wacana? (Opsional)'}
+                </button>
+                {showAdvancedGroup && (
+                  <div className="field" style={{ marginTop: 8 }}>
+                    <label>Nama Kelompok Bacaan / Wacana</label>
+                    <input
+                      className="input"
+                      style={{ minHeight: 40 }}
+                      value={qGroup}
+                      onChange={(e) => setQGroup(e.target.value)}
+                      placeholder="Contoh: Bacaan 1"
+                    />
+                    <span className="field-hint">
+                      Beberapa soal dengan nama kelompok yang sama akan selalu tampil berurutan walau soal diacak.
+                    </span>
+                  </div>
+                )}
+              </div>
+
               <div className="modal-actions">
-                <button type="button" className="btn btn-secondary" onClick={() => setQModalOpen(false)}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setQModalOpen(false)}
+                >
                   Batal
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={savingQ}>
-                  {savingQ ? 'Menyimpan...' : 'Simpan Soal'}
+                  {savingQ ? 'Menyimpan...' : editingQ ? 'Simpan Perubahan' : 'Simpan Soal'}
                 </button>
               </div>
             </form>
