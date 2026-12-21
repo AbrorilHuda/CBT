@@ -545,7 +545,7 @@ func (s *Server) handleProktorExamToken(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	expiresAt, err := s.authSvc.SetExamTokenWithTTL(r.Context(), examID, req.Active, req.Token, req.TTLSeconds)
+	finalToken, expiresAt, err := s.authSvc.SetExamTokenWithTTL(r.Context(), examID, req.Active, req.Token, req.TTLSeconds)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "exam not found")
@@ -564,6 +564,7 @@ func (s *Server) handleProktorExamToken(w http.ResponseWriter, r *http.Request) 
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"exam_id":                 examID,
+		"token":                   finalToken,
 		"token_active":            req.Active,
 		"token_expires_at":        expiresAt,
 		"token_remaining_seconds": remSec,

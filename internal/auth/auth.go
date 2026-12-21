@@ -396,15 +396,42 @@ func (s *Service) SetExamTokenActive(ctx context.Context, examID int64, active b
 	return s.store.SetExamTokenActive(ctx, examID, active, newToken)
 }
 
-func (s *Service) SetExamTokenWithTTL(ctx context.Context, examID int64, active bool, newToken string, ttlSeconds int64) (int64, error) {
-	var expiresAt int64
-	if active && ttlSeconds > 0 {
-		expiresAt = s.now().Unix() + ttlSeconds
+// SetExamTokenWithTTL updates an exam's token gate and expiration.
+// If the exam's previous token already expired (or forceRotate is true) and active is true,
+// an old expired token is NEVER reactivated — a fresh random 6-character token is always generated.
+func (s *Service) SetExamTokenWithTTL(ctx context.Context, examID int64, active bool, newToken string, ttlSeconds int64) (finalToken string, expiresAt int64, err error) {
+	nowUnix := s.now().Unix()
+	ex, err := s.store.GetExamByID(ctx, examID)
+	if err != nil {
+		return "", 0, err
 	}
-	if err := s.store.SetExamTokenWithExpiry(ctx, examID, active, newToken, expiresAt); err != nil {
-		return 0, err
+	cleanNew := strings.ToUpper(strings.TrimSpace(newToken))
+	prevExp := store.ParseTokenExpiresAt(ex.SettingsJSON)
+	wasExpired := prevExp > 0 && nowUnix > prevExp
+
+	if active {
+		if ttlSeconds > 0 {
+			expiresAt = nowUnix + ttlSeconds
+		}
+		// Never allow reactivating an expired token with the same code — always rotate to a fresh random code.
+		if wasExpired && (cleanNew == "" || strings.EqualFold(cleanNew, ex.Token)) {
+			for attempt := 0; attempt < 10; attempt++ {
+				gen, gErr := GenerateUnambiguousCode(6)
+				if gErr != nil {
+					return "", 0, gErr
+				}
+				if !strings.EqualFold(gen, ex.Token) {
+					cleanNew = gen
+					break
+				}
+			}
+		}
 	}
-	return expiresAt, nil
+	finalToken, err = s.store.SetExamTokenWithExpiry(ctx, examID, active, cleanNew, expiresAt)
+	if err != nil {
+		return "", 0, err
+	}
+	return finalToken, expiresAt, nil
 }
 
 // IsPanelStaff returns true for any non-student staff role allowed to log in to /panel.

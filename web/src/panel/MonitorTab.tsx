@@ -21,12 +21,15 @@ interface MonitorTabProps {
 }
 
 const UNAMBIGUOUS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-function randomToken(len = 6): string {
-  let out = '';
-  for (let i = 0; i < len; i++) {
-    out += UNAMBIGUOUS[Math.floor(Math.random() * UNAMBIGUOUS.length)];
+function randomToken(len = 6, exclude = ''): string {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    let out = '';
+    for (let i = 0; i < len; i++) {
+      out += UNAMBIGUOUS[Math.floor(Math.random() * UNAMBIGUOUS.length)];
+    }
+    if (!exclude || out !== exclude.toUpperCase()) return out;
   }
-  return out;
+  return 'K7M9P2';
 }
 
 const STATUS_LABELS: Record<string, { label: string; cls: string }> = {
@@ -694,33 +697,40 @@ export function MonitorTab({
                     </select>
 
                     {isEffectivelyOpen ? (
-                      <button
-                        type="button"
-                        disabled={busyAction === 'token'}
-                        onClick={() => void handleToggleToken(false)}
-                        className="h-10 px-4 rounded-xl text-xs font-bold bg-sheet border border-danger-border text-danger hover:bg-danger-soft transition"
-                      >
-                        Tutup Pintu Token
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={busyAction === 'token'}
+                          onClick={() => void handleToggleToken(false)}
+                          className="h-10 px-4 rounded-xl text-xs font-bold bg-sheet border border-danger-border text-danger hover:bg-danger-soft transition"
+                        >
+                          Tutup Pintu Token
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction === 'token'}
+                          onClick={() =>
+                            void handleToggleToken(true, randomToken(6, monitor.exam.token))
+                          }
+                          className="h-10 px-3.5 rounded-xl bg-sheet border border-line-strong text-xs font-bold text-ink hover:bg-subtle transition"
+                        >
+                          Acak Token Baru ({ttlMinLabel})
+                        </button>
+                      </>
                     ) : (
                       <button
                         type="button"
                         disabled={busyAction === 'token'}
-                        onClick={() => void handleToggleToken(true)}
+                        onClick={() =>
+                          void handleToggleToken(true, randomToken(6, monitor.exam.token))
+                        }
                         className="h-10 px-4 rounded-xl text-xs font-bold bg-brand text-sheet hover:bg-brand-hover transition"
                       >
-                        {isExpired ? `Aktifkan Lagi (${ttlMinLabel})` : `Buka Token (${ttlMinLabel})`}
+                        {isExpired
+                          ? `Rilis Token Acak Baru (${ttlMinLabel})`
+                          : `Buka & Acak Token (${ttlMinLabel})`}
                       </button>
                     )}
-
-                    <button
-                      type="button"
-                      disabled={busyAction === 'token'}
-                      onClick={() => void handleToggleToken(true, randomToken(6))}
-                      className="h-10 px-3.5 rounded-xl bg-sheet border border-line-strong text-xs font-bold text-ink hover:bg-subtle transition"
-                    >
-                      Acak Token Baru ({ttlMinLabel})
-                    </button>
                   </div>
                 </div>
               );

@@ -814,25 +814,65 @@ func TestProktorTokenExpiresAfter3Minutes(t *testing.T) {
 		t.Fatalf("expected 401 token_expired after 3 minutes, got %d %s", recJ2.Code, recJ2.Body.String())
 	}
 
-	// 4. Proktor releases a fresh 3-minute token -> Student 2 joins immediately!
-	recRenew := httptest.NewRecorder()
-	reqRenew := httptest.NewRequest(
+	// 4. Attempting to reactivate the SAME expired token MUST auto-rotate to a brand-new random token!
+	recSame := httptest.NewRecorder()
+	reqSame := httptest.NewRequest(
 		http.MethodPost,
 		fmt.Sprintf("/api/proktor/exams/%d/token", env.examID),
-		strings.NewReader(`{"active":true,"token":"NEW3MN","ttl_seconds":180}`),
+		strings.NewReader(`{"active":true,"token":"TIM3MN","ttl_seconds":180}`),
 	)
-	reqRenew.AddCookie(adminCookie)
-	reqRenew.Header.Set("X-CAT-Client", "panel-test")
-	env.handler.ServeHTTP(recRenew, reqRenew)
-	if recRenew.Code != http.StatusOK {
-		t.Fatalf("renew 3m token failed: %d %s", recRenew.Code, recRenew.Body.String())
+	reqSame.AddCookie(adminCookie)
+	reqSame.Header.Set("X-CAT-Client", "panel-test")
+	env.handler.ServeHTTP(recSame, reqSame)
+	if recSame.Code != http.StatusOK {
+		t.Fatalf("reactivate expired token failed: %d %s", recSame.Code, recSame.Body.String())
+	}
+	var rotOut struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(recSame.Body.Bytes(), &rotOut)
+	if rotOut.Token == "" || rotOut.Token == "TIM3MN" {
+		t.Fatalf("expected expired token TIM3MN to be auto-rotated to a new random token, got %q", rotOut.Token)
+	}
+
+	// Old expired token still cannot be used, while rotated random token succeeds!
+	recOld := httptest.NewRecorder()
+	reqOld := httptest.NewRequest(http.MethodPost, "/api/exams/join", strings.NewReader(`{"token_ujian":"TIM3MN"}`))
+	reqOld.AddCookie(c2)
+	env.handler.ServeHTTP(recOld, reqOld)
+	if recOld.Code != http.StatusUnauthorized {
+		t.Fatalf("expected old expired token to stay rejected, got %d", recOld.Code)
 	}
 
 	recJ2New := httptest.NewRecorder()
-	reqJ2New := httptest.NewRequest(http.MethodPost, "/api/exams/join", strings.NewReader(`{"token_ujian":"NEW3MN"}`))
+	reqJ2New := httptest.NewRequest(http.MethodPost, "/api/exams/join", strings.NewReader(fmt.Sprintf(`{"token_ujian":"%s"}`, rotOut.Token)))
 	reqJ2New.AddCookie(c2)
 	env.handler.ServeHTTP(recJ2New, reqJ2New)
 	if recJ2New.Code != http.StatusOK {
-		t.Fatalf("expected Student 2 to join with renewed token, got %d %s", recJ2New.Code, recJ2New.Body.String())
+		t.Fatalf("expected Student 2 to join with auto-rotated token %s, got %d %s", rotOut.Token, recJ2New.Code, recJ2New.Body.String())
+	}
+
+	// 5. Bulk delete all students requires exact confirmation phrase and keeps staff intact
+	recBadDel := httptest.NewRecorder()
+	reqBadDel := httptest.NewRequest(http.MethodDelete, "/api/panel/users/students", strings.NewReader(`{"confirm":"salah"}`))
+	reqBadDel.AddCookie(adminCookie)
+	reqBadDel.Header.Set("X-CAT-Client", "panel-test")
+	env.handler.ServeHTTP(recBadDel, reqBadDel)
+	if recBadDel.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when confirmation phrase wrong, got %d", recBadDel.Code)
+	}
+
+	recDelAll := httptest.NewRecorder()
+	reqDelAll := httptest.NewRequest(http.MethodDelete, "/api/panel/users/students", strings.NewReader(`{"confirm":"HAPUS SEMUA"}`))
+	reqDelAll.AddCookie(adminCookie)
+	reqDelAll.Header.Set("X-CAT-Client", "panel-test")
+	env.handler.ServeHTTP(recDelAll, reqDelAll)
+	if recDelAll.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting all students, got %d %s", recDelAll.Code, recDelAll.Body.String())
+	}
+	studentsLeft, _ := env.st.ListUsers(context.Background(), "murid", "")
+	staffLeft, _ := env.st.ListUsers(context.Background(), "staff", "")
+	if len(studentsLeft) != 0 || len(staffLeft) == 0 {
+		t.Fatalf("expected 0 students and >0 staff remaining, got students=%d staff=%d", len(studentsLeft), len(staffLeft))
 	}
 }

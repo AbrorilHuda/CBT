@@ -688,21 +688,20 @@ func (s *Store) LogoutAuthSession(ctx context.Context, tokenHash string, userID 
 	return err
 }
 
-func (s *Store) SetExamTokenActive(ctx context.Context, examID int64, active bool, newToken string) error {
-	return s.SetExamTokenWithExpiry(ctx, examID, active, newToken, 0)
-}
-
 // SetExamTokenWithExpiry updates an exam's token gate state, optional new token, and expiration timestamp (0 = no expiry).
-func (s *Store) SetExamTokenWithExpiry(ctx context.Context, examID int64, active bool, newToken string, expiresAt int64) error {
+// If active is true and the exam's current token is already expired, the caller MUST supply a different token
+// (or the auth layer auto-generates one); reusing an expired token is rejected.
+func (s *Store) SetExamTokenWithExpiry(ctx context.Context, examID int64, active bool, newToken string, expiresAt int64) (string, error) {
 	activeInt := 0
 	if active {
 		activeInt = 1
 	} else {
 		expiresAt = 0
 	}
-	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
-		var curSettings string
-		qErr := tx.QueryRow(`SELECT settings_json FROM exams WHERE id = ?`, examID).Scan(&curSettings)
+	var finalToken string
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		var curToken, curSettings string
+		qErr := tx.QueryRow(`SELECT token, settings_json FROM exams WHERE id = ?`, examID).Scan(&curToken, &curSettings)
 		if errors.Is(qErr, sql.ErrNoRows) {
 			return OpError{Err: ErrNotFound}
 		}
@@ -710,21 +709,28 @@ func (s *Store) SetExamTokenWithExpiry(ctx context.Context, examID int64, active
 			return qErr
 		}
 		nextSettings := MergeTokenExpiresAtIntoSettings(curSettings, expiresAt)
-
-		var err error
-		if strings.TrimSpace(newToken) != "" {
-			_, err = tx.Exec(
+		cleanNew := strings.ToUpper(strings.TrimSpace(newToken))
+		if cleanNew != "" {
+			finalToken = cleanNew
+			_, err := tx.Exec(
 				`UPDATE exams SET token_active = ?, token = ?, settings_json = ? WHERE id = ?`,
-				activeInt, strings.ToUpper(strings.TrimSpace(newToken)), nextSettings, examID,
+				activeInt, finalToken, nextSettings, examID,
 			)
-		} else {
-			_, err = tx.Exec(
-				`UPDATE exams SET token_active = ?, settings_json = ? WHERE id = ?`,
-				activeInt, nextSettings, examID,
-			)
+			return err
 		}
+		finalToken = curToken
+		_, err := tx.Exec(
+			`UPDATE exams SET token_active = ?, settings_json = ? WHERE id = ?`,
+			activeInt, nextSettings, examID,
+		)
 		return err
 	})
+	return finalToken, err
+}
+
+func (s *Store) SetExamTokenActive(ctx context.Context, examID int64, active bool, newToken string) error {
+	_, err := s.SetExamTokenWithExpiry(ctx, examID, active, newToken, 0)
+	return err
 }
 
 func (s *Store) InsertGladiReport(ctx context.Context, rep GladiReport) error {

@@ -263,6 +263,11 @@ export const panelApi = {
     }),
   deleteUser: (userId: number) =>
     panelFetch<{ deleted: boolean }>(`/api/panel/users/${userId}`, { method: 'DELETE' }),
+  deleteAllStudents: (confirmPhrase: string) =>
+    panelFetch<{ deleted: boolean; deleted_count: number }>('/api/panel/users/students', {
+      method: 'DELETE',
+      body: { confirm: confirmPhrase },
+    }),
 
   listExams: () => panelFetch<{ exams: PanelExam[] }>('/api/panel/exams'),
   createExam: (payload: {
@@ -299,6 +304,7 @@ export const panelApi = {
   setExamToken: (examId: number, active: boolean, token = '', ttlSeconds = 180) =>
     panelFetch<{
       exam_id: number;
+      token: string;
       token_active: boolean;
       token_expires_at: number;
       token_remaining_seconds: number;

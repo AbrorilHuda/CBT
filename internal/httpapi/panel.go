@@ -48,6 +48,7 @@ func (s *Server) registerPanelRoutes() {
 	s.mux.Handle("POST /api/panel/users/import", proktor("panel_users_import", s.handlePanelImportStudents))
 	s.mux.Handle("POST /api/panel/users/assign-shifts", proktor("panel_users_assign_shifts", s.handlePanelAssignShifts))
 	s.mux.Handle("POST /api/panel/users/{id}/reset-pin", proktor("panel_users_reset_pin", s.handlePanelResetStudentPIN))
+	s.mux.Handle("DELETE /api/panel/users/students", adminOnly("panel_users_delete_all_students", s.handlePanelDeleteAllStudents))
 	s.mux.Handle("DELETE /api/panel/users/{id}", adminOnly("panel_users_delete", s.handlePanelDeleteUser))
 
 	// Live Proctor Monitor & Violation Logs (admin & proktor)
@@ -362,6 +363,32 @@ func (s *Server) handlePanelDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": userID})
+}
+
+type panelDeleteAllStudentsReq struct {
+	Confirm string `json:"confirm"`
+}
+
+func (s *Server) handlePanelDeleteAllStudents(w http.ResponseWriter, r *http.Request) {
+	var req panelDeleteAllStudentsReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "konfirmasi penghapusan wajib dikirim")
+		return
+	}
+	if strings.ToUpper(strings.TrimSpace(req.Confirm)) != "HAPUS SEMUA" {
+		writeErrorCode(w, http.StatusBadRequest, "confirmation_required", "ketik persis 'HAPUS SEMUA' untuk mengonfirmasi penghapusan seluruh santri")
+		return
+	}
+	deleted, err := s.store.DeleteAllStudents(r.Context())
+	if err != nil {
+		s.logger.Error("delete all students failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":       true,
+		"deleted_count": deleted,
+	})
 }
 
 // --- Exams ---

@@ -84,12 +84,20 @@ function downloadCardsCSV(cards: StudentCardPIN[], shiftTimeMap: Record<number, 
 export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProps) {
   const isAdmin = currentUser.role === 'admin';
   const [subTab, setSubTab] = useState<'students' | 'import' | 'staff'>('students');
-  const [users, setUsers] = useState<UserSummary[]>([]);
+  const [students, setStudents] = useState<UserSummary[]>([]);
+  const [staffList, setStaffList] = useState<UserSummary[]>([]);
+  const [showAdminInStaff, setShowAdminInStaff] = useState(false);
   const [search, setSearch] = useState('');
   const [sesiFilter, setSesiFilter] = useState('all');
   const [loading, setLoading] = useState(false);
   const [msg, setMsg] = useState('');
   const [errMsg, setErrMsg] = useState('');
+
+  // Protected Delete All Students modal state
+  const [deleteAllOpen, setDeleteAllOpen] = useState(false);
+  const [deleteAllChecked, setDeleteAllChecked] = useState(false);
+  const [deleteAllConfirmText, setDeleteAllConfirmText] = useState('');
+  const [deletingAll, setDeletingAll] = useState(false);
 
   const [pinCards, setPinCards] = useState<StudentCardPIN[]>([]);
   const [cardTitle, setCardTitle] = useState('Kartu Peserta CAT');
@@ -116,11 +124,16 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
     if (subTab === 'import') return;
     setLoading(true);
     try {
-      const roleParam = subTab === 'staff' ? 'staff' : 'murid';
-      const res = await panelApi.listUsers(roleParam, search);
-      const fetched = res.users || [];
-      setUsers(fetched);
-      if (roleParam === 'murid') {
+      if (subTab === 'staff') {
+        const res = await panelApi.listUsers('staff', '');
+        const onlyStaff = (res.users || []).filter(
+          (u) => u.role === 'guru' || u.role === 'proktor' || u.role === 'admin',
+        );
+        setStaffList(onlyStaff);
+      } else {
+        const res = await panelApi.listUsers('murid', search);
+        const fetched = (res.users || []).filter((u) => u.role === 'murid');
+        setStudents(fetched);
         const byId = new Map(fetched.map((u) => [u.id, u]));
         setPinCards((prev) =>
           prev.length === 0
@@ -188,7 +201,7 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
         kelas: nextKelas,
         sesi: nextSesi,
       });
-      setUsers((prev) => prev.map((item) => (item.id === u.id ? res.user : item)));
+      setStudents((prev) => prev.map((item) => (item.id === u.id ? res.user : item)));
       setPinCards((prev) =>
         prev.map((c) =>
           c.id === u.id ? { ...c, kelas: res.user.kelas || '', sesi: res.user.sesi || 0 } : c,
@@ -307,6 +320,32 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
     }
   };
 
+  const openDeleteAllModal = () => {
+    setDeleteAllChecked(false);
+    setDeleteAllConfirmText('');
+    setDeleteAllOpen(true);
+  };
+
+  const handleConfirmDeleteAllStudents = async () => {
+    if (!deleteAllChecked || deleteAllConfirmText.trim().toUpperCase() !== 'HAPUS SEMUA') return;
+    setDeletingAll(true);
+    setErrMsg('');
+    setMsg('');
+    try {
+      const res = await panelApi.deleteAllStudents(deleteAllConfirmText.trim().toUpperCase());
+      setDeleteAllOpen(false);
+      setPinCards([]);
+      setMsg(
+        `Berhasil menghapus permanen ${res.deleted_count} santri. Akun Admin, Guru, dan Proktor tetap aman.`,
+      );
+      await Promise.all([loadUsers(), onRefreshOverview()]);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Gagal menghapus seluruh santri');
+    } finally {
+      setDeletingAll(false);
+    }
+  };
+
   const handleCSVFile = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -344,7 +383,7 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
     }
   };
 
-  const sesiCounts = users.reduce<Record<number, number>>((acc, u) => {
+  const sesiCounts = students.reduce<Record<number, number>>((acc, u) => {
     const s = u.sesi || 0;
     acc[s] = (acc[s] || 0) + 1;
     return acc;
@@ -360,11 +399,17 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
     return String(c.sesi || 0) === cardPrintSesiFilter;
   });
 
-  const filteredStudents = users.filter((u) => {
+  const filteredStudents = students.filter((u) => {
     if (sesiFilter === 'all') return true;
     if (sesiFilter === '0') return !u.sesi || u.sesi === 0;
     return String(u.sesi || 0) === sesiFilter;
   });
+
+  const visibleStaff = staffList.filter((u) =>
+    showAdminInStaff
+      ? u.role === 'guru' || u.role === 'proktor' || u.role === 'admin'
+      : u.role === 'guru' || u.role === 'proktor',
+  );
 
   const examsWithShifts = exams.filter((ex) => ex.shifts && ex.shifts.length > 0);
 
@@ -675,7 +720,7 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
               </select>
               <button
                 type="button"
-                disabled={busy || users.length === 0}
+                disabled={busy || students.length === 0}
                 onClick={() => void handleAutoSplitShifts(splitCount)}
                 className="h-9 px-3.5 rounded-lg bg-brand text-sheet text-xs font-bold hover:bg-brand-hover disabled:opacity-50 transition"
               >
@@ -683,7 +728,7 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
               </button>
               <button
                 type="button"
-                disabled={busy || users.length === 0}
+                disabled={busy || students.length === 0}
                 onClick={() => void handleAutoSplitShifts(0)}
                 className="h-9 px-3 rounded-lg text-xs font-semibold text-ink-2 hover:bg-subtle disabled:opacity-50 transition"
               >
@@ -706,7 +751,7 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
                 onChange={(e) => setSesiFilter(e.target.value)}
                 className="h-10 px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink"
               >
-                <option value="all">Semua Sesi ({users.length})</option>
+                <option value="all">Semua Sesi ({students.length})</option>
                 {MAX_SESI_OPTIONS.filter((n) => (sesiCounts[n] || 0) > 0).map((n) => (
                   <option key={n} value={String(n)}>
                     Sesi {n} ({sesiCounts[n]})
@@ -717,11 +762,23 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
                 )}
               </select>
             </div>
-            <span className="text-xs text-ink-3">
-              {loading
-                ? 'Memuat...'
-                : `Menampilkan ${filteredStudents.length} dari ${users.length} santri`}
-            </span>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-xs text-ink-3">
+                {loading
+                  ? 'Memuat...'
+                  : `Menampilkan ${filteredStudents.length} dari ${students.length} santri`}
+              </span>
+              {isAdmin && students.length > 0 && (
+                <button
+                  type="button"
+                  onClick={openDeleteAllModal}
+                  className="h-9 px-3 rounded-xl border border-danger-border bg-sheet text-xs font-bold text-danger hover:bg-danger-soft transition"
+                >
+                  Hapus Semua Santri...
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="overflow-x-auto rounded-xl border border-line">
@@ -739,7 +796,7 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
                 {filteredStudents.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="text-center py-8 text-ink-3">
-                      {users.length === 0
+                      {students.length === 0
                         ? 'Belum ada data santri. Tambahkan di atas atau gunakan tab Impor Massal.'
                         : 'Tidak ada santri yang cocok dengan filter.'}
                     </td>
@@ -908,6 +965,21 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
             </div>
           </form>
 
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-bold uppercase tracking-wider text-ink-2">
+              Daftar Akun Guru &amp; Proktor ({visibleStaff.length})
+            </div>
+            <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink-2">
+              <input
+                type="checkbox"
+                checked={showAdminInStaff}
+                onChange={(e) => setShowAdminInStaff(e.target.checked)}
+                className="accent-brand"
+              />
+              Tampilkan juga akun Admin
+            </label>
+          </div>
+
           <div className="overflow-x-auto rounded-xl border border-line">
             <table className="w-full border-collapse text-sm">
               <thead>
@@ -919,36 +991,127 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
-                {users.map((u) => (
-                  <tr key={u.id} className="hover:bg-canvas/70 transition">
-                    <td className="py-2.5 px-3 font-mono font-semibold text-ink">{u.nis}</td>
-                    <td className="py-2.5 px-3 font-semibold text-ink">{u.nama}</td>
-                    <td className="py-2.5 px-3">
-                      <span className="inline-flex px-2.5 py-0.5 rounded-full text-xs font-bold bg-brand-soft border border-brand-border text-brand uppercase">
-                        {u.role}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-3">
-                      {u.id === currentUser.id ? (
-                        <span className="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-subtle border border-line text-ink-2">
-                          Akun Anda
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteUser(u)}
-                          className="h-8 px-3 rounded-lg border border-danger-border bg-sheet text-xs font-semibold text-danger hover:bg-danger-soft transition"
-                        >
-                          Hapus
-                        </button>
-                      )}
+                {visibleStaff.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="text-center py-8 text-ink-3">
+                      Belum ada akun Guru atau Proktor. Tambahkan menggunakan formulir di atas.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  visibleStaff.map((u) => (
+                    <tr key={u.id} className="hover:bg-canvas/70 transition">
+                      <td className="py-2.5 px-3 font-mono font-semibold text-ink">{u.nis}</td>
+                      <td className="py-2.5 px-3 font-semibold text-ink">{u.nama}</td>
+                      <td className="py-2.5 px-3">
+                        <span className="inline-flex px-2.5 py-0.5 rounded-full text-xs font-bold bg-brand-soft border border-brand-border text-brand uppercase">
+                          {u.role}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3">
+                        {u.id === currentUser.id ? (
+                          <span className="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-subtle border border-line text-ink-2">
+                            Akun Anda
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteUser(u)}
+                            className="h-8 px-3 rounded-lg border border-danger-border bg-sheet text-xs font-semibold text-danger hover:bg-danger-soft transition"
+                          >
+                            Hapus
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
         </section>
+      )}
+
+      {/* Protected Confirmation Modal: Delete All Students */}
+      {deleteAllOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-ink/60 backdrop-blur-[2px] flex items-center justify-center p-4 no-print"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="del-all-title"
+          onClick={() => !deletingAll && setDeleteAllOpen(false)}
+        >
+          <div
+            className="w-full max-w-[490px] rounded-2xl bg-sheet border-2 border-danger-border p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div>
+              <span className="inline-flex px-2.5 py-0.5 rounded-full text-xs font-bold bg-danger-soft border border-danger-border text-danger">
+                Konfirmasi Penghapusan Massal
+              </span>
+              <h3 id="del-all-title" className="mt-2 text-lg font-bold text-danger m-0">
+                Hapus Permanen Seluruh {students.length} Santri?
+              </h3>
+            </div>
+
+            <div className="rounded-xl border border-danger-border bg-danger-soft/70 px-4 py-3 text-sm text-danger space-y-1">
+              <div className="font-bold">Tindakan ini tidak dapat dibatalkan!</div>
+              <p className="m-0 text-xs leading-relaxed text-ink">
+                Semua akun santri ({students.length} peserta) beserta sesi ujian, jawaban, dan log pelanggarannya akan dihapus permanen. Akun <strong>Admin, Guru, dan Proktor</strong> tidak akan ikut terhapus.
+              </p>
+            </div>
+
+            <label className="flex items-start gap-2.5 text-xs text-ink-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={deleteAllChecked}
+                onChange={(e) => setDeleteAllChecked(e.target.checked)}
+                className="mt-0.5 accent-danger"
+              />
+              <span>
+                Saya mengerti seluruh data santri akan hilang permanen (disarankan membuat Backup di tab Sistem terlebih dahulu).
+              </span>
+            </label>
+
+            <div className="space-y-1.5">
+              <label htmlFor="del-all-input" className="block text-xs font-bold text-ink">
+                Ketik <code className="font-mono bg-subtle px-1.5 py-0.5 rounded text-danger">HAPUS SEMUA</code> untuk membuka tombol hapus:
+              </label>
+              <input
+                id="del-all-input"
+                type="text"
+                autoComplete="off"
+                placeholder="Ketik HAPUS SEMUA"
+                value={deleteAllConfirmText}
+                onChange={(e) => setDeleteAllConfirmText(e.target.value)}
+                disabled={deletingAll}
+                className="w-full h-10 px-3 rounded-xl border border-line-strong bg-[#fffefa] font-mono text-sm font-bold text-ink uppercase focus:outline-none focus:border-danger focus:ring-4 focus:ring-danger-soft"
+              />
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={deletingAll}
+                onClick={() => setDeleteAllOpen(false)}
+                className="h-10 px-4 rounded-xl border border-line-strong bg-sheet text-sm font-semibold text-ink hover:bg-subtle transition"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={
+                  deletingAll ||
+                  !deleteAllChecked ||
+                  deleteAllConfirmText.trim().toUpperCase() !== 'HAPUS SEMUA'
+                }
+                onClick={() => void handleConfirmDeleteAllStudents()}
+                className="h-10 px-4 rounded-xl bg-danger text-sheet text-sm font-bold hover:bg-danger-hover disabled:opacity-40 disabled:cursor-not-allowed transition"
+              >
+                {deletingAll ? 'Menghapus...' : `Hapus Permanen (${students.length} Santri)`}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </>
   );

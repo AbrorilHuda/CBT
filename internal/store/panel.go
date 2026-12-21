@@ -344,6 +344,43 @@ func (s *Store) DeleteUser(ctx context.Context, userID int64) error {
 	return err
 }
 
+// DeleteAllStudents removes all student ('murid') accounts and cascades their sessions/answers/violations.
+// Staff accounts (admin, guru, proktor) are strictly preserved.
+func (s *Store) DeleteAllStudents(ctx context.Context) (int64, error) {
+	var deleted int64
+	var deletedIDs []int64
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		rows, qErr := tx.Query(`SELECT id FROM users WHERE role = 'murid'`)
+		if qErr != nil {
+			return qErr
+		}
+		for rows.Next() {
+			var id int64
+			if sErr := rows.Scan(&id); sErr != nil {
+				rows.Close()
+				return sErr
+			}
+			deletedIDs = append(deletedIDs, id)
+		}
+		rows.Close()
+		if rErr := rows.Err(); rErr != nil {
+			return rErr
+		}
+		res, delErr := tx.Exec(`DELETE FROM users WHERE role = 'murid'`)
+		if delErr != nil {
+			return delErr
+		}
+		deleted, _ = res.RowsAffected()
+		return nil
+	})
+	if err == nil && s.lastSeen != nil {
+		for _, id := range deletedIDs {
+			s.lastSeen.DeleteUser(id)
+		}
+	}
+	return deleted, err
+}
+
 // --- Exams (Panel CRUD) ---
 
 type PanelExamSummary struct {
