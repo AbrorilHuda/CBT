@@ -626,7 +626,7 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
                       </span>
                       {c.kelas && (
                         <span>
-                          <span className="text-ink-3">Kelas: </span>
+                          <span className="text-ink-3">Kelas/Ruang: </span>
                           <strong className="text-ink">{c.kelas}</strong>
                         </span>
                       )}
@@ -673,10 +673,10 @@ export function UsersTab({ currentUser, exams, onRefreshOverview }: UsersTabProp
               className="h-10 flex-1 min-w-[180px] px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft"
             />
             <input
-              placeholder="Kelas (opsional)"
+              placeholder="Kelas/Ruang (opsional)"
               value={newKelas}
               onChange={(e) => setNewKelas(e.target.value)}
-              className="h-10 w-28 px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink focus:outline-none focus:border-brand"
+              className="h-10 w-40 px-3 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink focus:outline-none focus:border-brand"
             />
             <select
               value={newSesi}

@@ -18,7 +18,21 @@ Seluruh aplikasi (server Go, database SQLite tertanam, aplikasi ujian santri, pa
 | 3. Ruang Proktor & Monitoring Live (`/panel`) | 4. Halaman Login Santri (`/`) |
 | :---: | :---: |
 | ![Ruang Proktor dan Monitoring Live](image-docs/dashboard.png) | ![Halaman Masuk Peserta Ujian Santri](image-docs/siswa.png) |
-| *Kontrol token ujian, pemantauan real-time, bunyi lonceng pengawas, log anti-curang, dan buka kunci sesi.* | *Santri masuk lewat HP/laptop memakai NIS, PIN 8 karakter dari Kartu Ujian, dan Token Ujian.* |
+| *Kontrol token 3 menit, filter sesi, bunyi lonceng pengawas, antrean anti-curang, dan buka kunci sesi.* | *Santri masuk lewat HP/laptop memakai NIS & PIN 8 karakter ke Mode Standby, lalu masukkan Token Ujian.* |
+
+---
+
+## Pembaruan Terbaru
+
+- **Alur Login Santri + Mode Standby (Ruang Tunggu):** Santri kini login cukup memakai **NIS** (tidak sensitif huruf besar/kecil) + **PIN 8 Karakter** tanpa perlu Token di layar login. Setelah masuk, santri berada di **Mode Standby** dan tinggal memasukkan **Token Ujian** saat pengawas membuka ujian — selesai mapel 1 bisa langsung kembali ke Ruang Standby untuk memasukkan token mapel berikutnya tanpa login ulang.
+- **Token Ujian Berlaku 3 Menit & Rotasi Acak Wajib:** Setiap kali proktor membuka/mengacak token, token otomatis berlaku **3 menit** (opsi 3/5/10 menit atau tanpa batas) dengan **hitung mundur per detik live** di Ruang Proktor. Token yang sudah kedaluwarsa **tidak bisa diaktifkan kembali** dan selalu diputar ke kode acak baru (santri yang sudah masuk sebelum kedaluwarsa tetap aman mengerjakan).
+- **Pembagian Sesi Gelombang & Jadwal Fleksibel (Format 24 Jam Penuh):**
+  - Input/impor santri mendukung **Kelas/Ruang** & **Sesi** (`NIS, Nama, Kelas, Sesi`), dilengkapi tombol **Bagi Sesi Otomatis** (2–5 sesi) dan ubah sesi manual 1 klik.
+  - Jadwal ujian & jadwal tiap sesi (Sesi 1, Sesi 2, dst.) memakai **input 24 jam penuh (`00:00 – 23:59`, tanpa AM/PM)** dan bisa diubah kapan saja. Server otomatis menolak santri Sesi 2 yang mencoba masuk di jam Sesi 1.
+  - Filter **Sesi 1 / Sesi 2** langsung tersedia di **Ruang Proktor** dan kolom **Kelas & Sesi** ikut masuk ke ekspor **Rekap Nilai Excel (`.csv`)**.
+- **Cetak Kartu Peserta Putih Polos (Hemat Tinta):** Latar belakang kertas otomatis **putih polos murni** saat dicetak, menampilkan **`Kelas/Ruang`**, lencana **Sesi & Jam fleksibel** (bisa diisi dari jadwal ujian, ketik bebas, atau dikosongkan), judul kartu kustom, serta filter cetak per sesi.
+- **UI & UX Baru Berbasis Tailwind CSS v4:** Seluruh tampilan **Wizard Setup Awal (`/setup`)**, **Login Staf (`/panel`)** (dengan deteksi otomatis database kosong ke `/setup`), **Sidebar Panel Admin berikon**, *onboarding empty state* interaktif, **Login Santri**, **Ruang Standby**, hingga **Ruang Ujian** telah diperbarui ke **Tailwind CSS v4** (tetap 100% offline dan ringan).
+- **Perbaikan Pengelolaan Santri & Staf:** Tab **Akun Staf** kini terpisah penuh (hanya menampilkan akun Guru & Proktor, tidak pernah mencampur murid), dan Admin kini memiliki tombol **Hapus Semua Santri...** dengan **proteksi 3 lapis** (peringatan, centang konfirmasi, dan ketik persis `HAPUS SEMUA`).
 
 ---
 
@@ -54,13 +68,13 @@ Setelah masuk ke dashboard, ikuti urutan persiapan berikut:
 
 ![Ruang Proktor dan Monitoring Live](image-docs/dashboard.png)
 
-1. **Santri & Kartu PIN** → Tambah atau impor daftar santri dari Excel/CSV → klik **Cetak Kartu Ujian** (otomatis memuat NIS, Nama, dan PIN unik 8 karakter berlogo Ainul Huda).
-2. **Ujian & Bank Soal** → Buat jadwal ujian, atur durasi & **Pengawasan Anti-Curang**, lalu tambah soal Pilihan Ganda / Esai memakai **Editor Visual** (seperti Microsoft Word, tanpa perlu mengetik kode HTML; tersedia tombol tabel, rumus matematika, dan unggah gambar). Anda juga bisa membuat akun khusus **`guru`** atau **`proktor`** di menu **Sistem & Backup / Akun Staf**.
-3. **Ruang Proktor** → Pilih ujian yang akan berlangsung lalu klik **Buka Pintu Token** saat ujian dimulai. Pastikan tombol **🔔 Bunyi Pengawas: NYALA** aktif agar laptop pengawas berbunyi bila ada santri keluar dari tab/aplikasi.
+1. **Santri & Kartu PIN** → Tambah atau impor daftar santri dari Excel/CSV (`NIS, Nama, Kelas, Sesi`) → klik **Bagi Otomatis** bila dibagi 2/3 sesi → klik **Cetak Kartu Ujian** (kertas putih polos hemat tinta memuat NIS, Nama, **Kelas/Ruang**, Sesi/Jam fleksibel, dan PIN 8 karakter berlogo Ainul Huda).
+2. **Ujian & Bank Soal** → Buat jadwal ujian (format **24 jam**), atur durasi, jadwal **Sesi Gelombang** (opsional) & **Pengawasan Anti-Curang**, lalu tambah soal Pilihan Ganda / Esai memakai **Editor Visual** (seperti Microsoft Word, tanpa perlu mengetik kode HTML; tersedia tombol tabel, rumus matematika, dan unggah gambar). Akun khusus **`guru`** atau **`proktor`** dapat dibuat di tab **Santri & Kartu PIN → Akun Staf**.
+3. **Ruang Proktor** → Pilih ujian yang akan berlangsung lalu klik **Buka & Acak Token (3 Mnt)** saat ujian dimulai (token otomatis berlaku 3 menit dengan hitung mundur live dan wajib acak baru jika sudah kedaluwarsa). Pastikan tombol **🔔 Bunyi Pengawas: NYALA** aktif agar laptop pengawas berbunyi bila ada santri keluar dari tab/aplikasi.
 4. **Sistem & Backup** → Catat alamat LAN (`http://<IP-LAPTOP>:8080/`) atau tampilkan **QR Code (`/qr`)** ke proyektor/papan agar santri bisa langsung membuka halaman ujian dari HP/laptop mereka.
 
 ### Langkah 4 — Peserta Masuk dari HP / Laptop (`/`)
-Santri membuka alamat `http://<IP-LAPTOP>:8080/` di browser (Chrome/Safari/Edge), lalu mengisi **NIS**, **PIN 8 Karakter** (sesuai kartu ujian), dan **Token Ujian** yang dibagikan proktor:
+Santri membuka alamat `http://<IP-LAPTOP>:8080/` di browser (Chrome/Safari/Edge), login lebih awal memakai **NIS** dan **PIN 8 Karakter** (sesuai kartu ujian) ke **Mode Standby**, lalu memasukkan **Token Ujian** saat pengawas membuka pintu token:
 
 ![Halaman Masuk Peserta Ujian Santri](image-docs/siswa.png)
 
@@ -96,11 +110,11 @@ cat-server.exe -addr :8080 -db cat.db -media media -admin-cidrs 127.0.0.1/32,192
 
 ## Fitur Utama
 
-### 1. Aplikasi Ujian Murid (`/`) — Responsif Desktop & HP
-- **Login aman per santri**: memakai **NIS + PIN unik 8 karakter** (tanpa huruf/angka ambigu `0/O/1/I/l`) + **Token Ujian** yang dikontrol proktor, dilengkapi rate limit anti-brute-force dan proteksi perangkat (`device_id`) agar santri tidak bisa menendang sesi teman.
+### 1. Aplikasi Ujian Murid (`/`) — Responsif Desktop & HP (Tailwind CSS v4)
+- **Login santri + Mode Standby**: login aman memakai **NIS** (case-insensitive) + **PIN unik 8 karakter** (tanpa huruf/angka ambigu `0/O/1/I/l`) ke ruang tunggu **Mode Standby**, dilengkapi rate limit anti-brute-force dan proteksi perangkat (`device_id`). Saat ujian dimulai, santri memasukkan **Token Ujian** (berlaku 3 menit) di ruang standby; selesai ujian bisa langsung kembali ke ruang standby untuk ujian mapel berikutnya.
 - **Timer adil (`/ready`)**: waktu ujian baru mulai berjalan setelah paket soal dan seluruh gambar selesai diunduh ke HP/laptop santri.
 - **Nyaman di HP maupun Laptop**: pengatur ukuran teks (`A- / A / A+`), navigasi jempol sticky + bottom drawer daftar soal di HP, sidebar navigator + pintasan keyboard (`A–E`, `←/→`) di desktop, tombol **Ragu-ragu**, dan **zoom lightbox** saat gambar diketuk.
-- **Tahan WiFi putus-nyambung**: setiap jawaban langsung tersimpan lokal dengan nomor urut (`seq`) dan otomatis dikirim ulang dengan retry+backoff saat WiFi stabil; bila sesi dilepas proktor, antrean jawaban lokal tetap aman dan tersinkronkan setelah login ulang.
+- **Tahan WiFi putus-nyambung**: setiap jawaban langsung tersimpan lokal dengan nomor urut (`seq`) dan otomatis dikirim ulang dengan retry+backoff saat WiFi stabil; bila sesi dilepas proktor, login ulang darurat cukup memakai PIN saja dan antrean jawaban lokal tetap aman.
 - **Pengawasan Anti-Curang (dapat diatur per ujian)**:
   - Deteksi keluar tab/aplikasi & keluar layar penuh (*Fullscreen*) dengan toleransi (*grace period*, default 3 detik) + blokir klik kanan & salin teks soal (kotak jawaban esai tetap normal).
   - **Alarm suara 100% offline** (Web Audio API) di perangkat santri + dialog peringatan.
@@ -108,13 +122,13 @@ cat-server.exe -addr :8080 -db cat.db -media media -admin-cidrs 127.0.0.1/32,192
 - **Konten soal kaya (100% offline)**: mendukung **Pilihan Ganda** & **Esai**, tabel responsif, subskrip/superskrip, gambar di soal maupun pilihan, dan rumus matematika TeX (`\(...\)`, `\[...\]`) dengan **KaTeX offline** (disanitasi ketat di server).
 
 ### 2. Panel Pengelola (`/panel`) — Pemisahan Hak Akses Ketat (RBAC)
-Panel ini diproteksi pembatasan IP (`-admin-cidrs`), cookie `HttpOnly` + `SameSite=Strict`, proteksi CSRF, dan memisahkan 3 peran secara ketat:
+Panel ini diproteksi pembatasan IP (`-admin-cidrs`), cookie `HttpOnly` + `SameSite=Strict`, proteksi CSRF, deteksi otomatis `/setup` saat database kosong, dan memisahkan 3 peran secara ketat:
 
 | Peran | Hak Akses |
 | --- | --- |
-| **`admin`** | Akses penuh: semua fitur, manajemen akun staf, hapus santri/ujian, serta **Backup, Unduh & Restore Live Database** (`VACUUM INTO`). |
-| **`guru`** | **Ujian & Bank Soal** (editor visual ramah awam tanpa HTML, pembuat tabel & rumus KaTeX, unggah gambar, pengaturan anti-curang) serta **Koreksi Manual Esai & Unduh Rekap Nilai Excel (`.csv`)**. Tidak melihat token pintu ujian atau ruang proktor. |
-| **`proktor`** | **Ruang Proktor Live** (buka/tutup/acak Token, monitor santri yang ikut ujian, **lonceng pengawas**, antrean notifikasi anti-curang per santri, **Log Pelanggaran**, 1-klik **Buka Kunci** & **Release Sesi**), **Santri & Kartu PIN** (impor CSV/Excel, Reset PIN, **Cetak Kartu Ujian**), serta **Mode Gladi**. Tidak bisa melihat kunci jawaban atau mengubah nilai. |
+| **`admin`** | Akses penuh: semua fitur, manajemen akun staf (Guru & Proktor), hapus santri satuan maupun **Hapus Semua Santri (proteksi 3 lapis)**, hapus ujian, serta **Backup, Unduh & Restore Live Database** (`VACUUM INTO`). |
+| **`guru`** | **Ujian & Bank Soal** (editor visual ramah awam tanpa HTML, pembuat tabel & rumus KaTeX, unggah gambar, jadwal sesi fleksibel 24 jam, pengaturan anti-curang) serta **Koreksi Manual Esai & Unduh Rekap Nilai Excel (`.csv` lengkap dengan Kelas & Sesi)**. Tidak melihat token pintu ujian atau ruang proktor. |
+| **`proktor`** | **Ruang Proktor Live** (rilis/tutup/acak Token berlaku 3 menit + hitung mundur live, filter Sesi 1/2, **lonceng pengawas**, antrean notifikasi anti-curang per santri, **Log Pelanggaran**, 1-klik **Buka Kunci** & **Release Sesi**), **Santri & Kartu PIN** (impor CSV/Excel, bagi sesi otomatis, Reset PIN, **Cetak Kartu Ujian putih polos hemat tinta**), serta **Mode Gladi**. Tidak bisa melihat kunci jawaban atau mengubah nilai. |
 
 ### 3. Mode Gladi (`/gladi` & `/gladi/dashboard`)
 - Simulasi uji coba WiFi & server di lokasi sekolah sehari sebelum ujian memakai HP nyata + QR Code (`/qr`) dan indikator lampu lalu lintas (Hijau / Kuning / Merah).
