@@ -61,3 +61,12 @@ Pembaruan terakhir: 2026-12-13 (selesai Iterasi 3b). Semua klaim di bawah mengac
 | Tahap B.6 | Klarifikasi `questions` sudah urut murid (`urutan_soal` hanya referensi) | SELESAI | `docs/openapi.yaml`, `internal/exam/service.go` |
 | Tahap B.7 | Dokumentasi fallback aman untuk soal bertipe tak dikenal | SELESAI | `docs/openapi.yaml` |
 | Tahap B.8 | Pembaruan `cmd/seed` (tabel, `sub`/`sup`, TeX, gambar inline & di opsi), k6/loadgen/crashcheck/gladi, dan `docs/openapi.yaml` v0.4.0 | SELESAI | `cmd/seed/main.go`, `loadtest/*.js`, `cmd/loadgen/main.go`, `cmd/crashcheck/main.go`, `internal/httpapi/gladi.html`, `docs/openapi.yaml` |
+
+## Frontend Ujian Murid (`web/` + `internal/web/dist`)
+
+| Butir | Status | Bukti |
+| --- | --- | --- |
+| SPA React + Vite + TypeScript responsif Desktop & Mobile (login PIN, layar instruksi, pra-unduh `media_manifest` + `/ready`, ruang ujian, navigator nomor + bottom drawer mobile, review submit atomik, layar selesai) | SELESAI | `web/src/`, `internal/web/dist/`, `build.ps1`, `internal/web/handler_test.go` |
+| Render HTML tersanitasi + rumus TeX `\(...\)`/`\[...\]` offline (KaTeX) + lightbox gambar + pengatur ukuran teks `A-/A/A+` + fallback aman tipe soal tak dikenal | SELESAI | `web/src/lib/mathHtml.ts`, `web/src/components/MathContent.tsx`, `web/src/components/ExamWorkspace.tsx` |
+| Antrean jawaban lokal ber-`seq` di `localStorage`, retry+backoff, heartbeat 25 dtk, dan dialog login ulang tanpa membuang antrean saat `401 session_replaced`/`session_released` | SELESAI | `web/src/lib/answerQueue.ts`, `web/src/lib/api.ts`, `web/src/components/ExamWorkspace.tsx` |
+| Pra-kompres `.gz` aset build & embed ke satu binary `cat-server.exe` tanpa CGO | SELESAI | `web/vite.config.ts`, `internal/web/handler_test.go`, `bin/cat-server.exe` |

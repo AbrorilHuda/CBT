@@ -3,6 +3,7 @@ package web
 import (
 	"compress/gzip"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -45,8 +46,30 @@ func TestSPAFallbackCacheHeadersAndPrecompressedGzip(t *testing.T) {
 		}
 	}
 
-	// 3. Hashed asset WITH Accept-Encoding: gzip serves pre-compressed .gz + immutable cache
-	reqGz := httptest.NewRequest(http.MethodGet, "/assets/app.deadbeef.js", nil)
+	// 3. Find a real pre-compressed hashed .js asset from embedded dist/assets and test gzip negotiation
+	sub, err := fs.Sub(DistFS, "dist/assets")
+	if err != nil {
+		t.Fatalf("fs.Sub dist/assets: %v", err)
+	}
+	entries, err := fs.ReadDir(sub, ".")
+	if err != nil {
+		t.Fatalf("ReadDir dist/assets: %v", err)
+	}
+	var jsAsset string
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasSuffix(name, ".js") {
+			if _, gzErr := fs.Stat(sub, name+".gz"); gzErr == nil {
+				jsAsset = "/assets/" + name
+				break
+			}
+		}
+	}
+	if jsAsset == "" {
+		t.Fatalf("expected at least one .js asset with pre-compressed .gz sibling in internal/web/dist/assets")
+	}
+
+	reqGz := httptest.NewRequest(http.MethodGet, jsAsset, nil)
 	reqGz.Header.Set("Accept-Encoding", "gzip, deflate")
 	recGz := httptest.NewRecorder()
 	h.ServeHTTP(recGz, reqGz)
@@ -65,18 +88,18 @@ func TestSPAFallbackCacheHeadersAndPrecompressedGzip(t *testing.T) {
 	}
 	raw, _ := io.ReadAll(gr)
 	_ = gr.Close()
-	if !strings.Contains(string(raw), "CAT student web placeholder") {
-		t.Fatalf("unexpected gunzipped asset: %s", string(raw))
+	if len(raw) == 0 {
+		t.Fatalf("expected non-empty gunzipped asset for %s", jsAsset)
 	}
 
-	// 4. Hashed asset WITHOUT Accept-Encoding: gzip serves uncompressed JS
+	// 4. Hashed asset WITHOUT Accept-Encoding: gzip serves uncompressed JS matching gunzipped payload
 	recPlain := httptest.NewRecorder()
-	h.ServeHTTP(recPlain, httptest.NewRequest(http.MethodGet, "/assets/app.deadbeef.js", nil))
+	h.ServeHTTP(recPlain, httptest.NewRequest(http.MethodGet, jsAsset, nil))
 	if recPlain.Code != http.StatusOK || recPlain.Header().Get("Content-Encoding") != "" {
 		t.Fatalf("plain asset: status=%d encoding=%q", recPlain.Code, recPlain.Header().Get("Content-Encoding"))
 	}
-	if !strings.Contains(recPlain.Body.String(), "CAT student web placeholder") {
-		t.Fatalf("unexpected plain asset body")
+	if recPlain.Body.String() != string(raw) {
+		t.Fatalf("plain asset body does not match gunzipped .gz body for %s", jsAsset)
 	}
 
 	// 5. Missing asset under /assets/ returns 404 (not index.html)

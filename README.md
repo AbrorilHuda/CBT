@@ -207,8 +207,8 @@ go test ./...
 ### B. Heartbeat Ringan di Memori
 - `POST /api/sessions/{id}/heartbeat` memperbarui `last_seen` di memori (tanpa memblokir SQLite writer) dan mem-flush seluruh entri dirty dalam **satu transaksi** setiap `-heartbeat-flush` (default `15s`) serta saat graceful shutdown. Pemeriksaan takeover `device_id` membaca langsung dari memori.
 
-### C. Hosting Frontend (`internal/web`), `build.ps1`, dan Mode Dev
-- Paket `internal/web` menanam `internal/web/dist` ke binary via `//go:embed all:dist` (saat ini berisi placeholder untuk `/` murid dan `/panel` admin/proktor).
+### C. Frontend Ujian Murid (`web/`), Hosting (`internal/web`), `build.ps1`, dan Mode Dev
+- Folder `web/` berisi SPA ujian murid (**React 19 + Vite + TypeScript + KaTeX offline + Plus Jakarta Sans lokal**) yang responsif untuk **Desktop dan Mobile** (login PIN, layar instruksi & pra-unduh `media_manifest`, ruang ujian dengan navigator sidebar/bottom-drawer, pengatur ukuran teks `A-/A/A+`, lightbox gambar, antrean jawaban lokal ber-`seq` dengan retry+backoff, pemulihan sesi `session_replaced`/`session_released`, dan submit atomik). Hasil build ditanam ke binary via `//go:embed all:dist` di `internal/web/dist` (`/panel` masih berupa placeholder untuk iterasi panel admin/proktor).
 - Aset berhash (`/assets/*`) disajikan dengan `Cache-Control: public, max-age=31536000, immutable` dan mendukung berkas pra-kompres `.gz` (berdasarkan `Accept-Encoding: gzip`; tanpa brotli karena HTTP polos). `index.html` dan fallback SPA memakai `Cache-Control: no-cache`.
 - Bangun produksi lengkap (frontend di `web/` + 4 binary Go):
   ```powershell

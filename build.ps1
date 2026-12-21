@@ -19,9 +19,10 @@ try {
         Write-Host '=== 1/3 Membangun frontend di web/ (npm ci && npm run build) ==='
         Push-Location (Join-Path $root 'web')
         try {
-            npm ci
+            $npmCmd = if (Get-Command npm.cmd -ErrorAction SilentlyContinue) { 'npm.cmd' } else { 'npm' }
+            & $npmCmd ci
             if ($LASTEXITCODE -ne 0) { throw "npm ci gagal ($LASTEXITCODE)" }
-            npm run build
+            & $npmCmd run build
             if ($LASTEXITCODE -ne 0) { throw "npm run build gagal ($LASTEXITCODE)" }
         } finally {
             Pop-Location
@@ -39,6 +40,7 @@ try {
     }
 
     Write-Host '=== 3/3 Membangun binary Go (CGO_ENABLED=0 windows/amd64) ==='
+    $env:GOTOOLCHAIN = 'local'
     $env:CGO_ENABLED = '0'
     $env:GOOS = 'windows'
     $env:GOARCH = 'amd64'

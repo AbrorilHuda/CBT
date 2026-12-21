@@ -1,7 +1,9 @@
 # Binaries
 *.exe
 bin/
-dist/
+web/dist/
+web/node_modules/
+!internal/web/dist/
 
 # SQLite databases and WAL/SHM files
 *.db
