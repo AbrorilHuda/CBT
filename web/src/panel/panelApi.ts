@@ -167,10 +167,17 @@ export interface ExamResultRow {
 }
 
 export interface BackupEntry {
-  name: string;
+  filename: string;
   path: string;
   size_bytes: number;
-  mod_time: string;
+  created_at: number;
+}
+
+export interface RestoreResponse {
+  restored: boolean;
+  restored_from: string;
+  safety_backup?: string;
+  rows_restored: number;
 }
 
 export const panelApi = {
@@ -321,6 +328,21 @@ export const panelApi = {
 
   listBackups: () => panelFetch<{ backups: BackupEntry[] }>('/api/admin/backups'),
   createBackupNow: () => panelFetch<BackupEntry>('/api/admin/backup', { method: 'POST' }),
+  backupDownloadUrl: (filename: string) =>
+    `/api/admin/backups/${encodeURIComponent(filename)}/download`,
+  restoreBackup: (filename: string) =>
+    panelFetch<RestoreResponse>(
+      `/api/admin/backups/${encodeURIComponent(filename)}/restore`,
+      { method: 'POST' },
+    ),
+  restoreFromUpload: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return panelFetch<RestoreResponse>('/api/admin/restore/upload', {
+      method: 'POST',
+      body: fd,
+    });
+  },
   setGladiConfig: (enabled: boolean, exam_id: number) =>
     panelFetch<{ gladi_enabled: boolean; gladi_exam_id: number }>('/api/proktor/gladi/config', {
       method: 'POST',

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"sync"
 	"time"
 
 	"cat-aida/internal/store"
@@ -40,6 +41,7 @@ type ServiceOptions struct {
 
 type Service struct {
 	store           *store.Store
+	mu              sync.RWMutex
 	hmacSecret      string
 	activeWindowSec int64
 	now             func() time.Time
@@ -63,7 +65,24 @@ func (s *Service) SetNowFunc(fn func() time.Time) {
 }
 
 func (s *Service) ComputePinHMAC(pin string) string {
-	return ComputePinHMAC(pin, s.hmacSecret)
+	return ComputePinHMAC(pin, s.getHMACSecret())
+}
+
+func (s *Service) getHMACSecret() string {
+	s.mu.RLock()
+	sec := s.hmacSecret
+	s.mu.RUnlock()
+	return sec
+}
+
+// SetHMACSecret updates the in-memory HMAC secret (e.g. immediately after live DB restore).
+func (s *Service) SetHMACSecret(secret string) {
+	if strings.TrimSpace(secret) == "" {
+		return
+	}
+	s.mu.Lock()
+	s.hmacSecret = secret
+	s.mu.Unlock()
 }
 
 func (s *Service) ActiveWindowSec() int64 {
@@ -158,7 +177,7 @@ func (s *Service) LoginStudent(ctx context.Context, nis, pin, examToken, deviceI
 		return nil, ErrInvalidCredentials
 	}
 
-	expectedHMAC := ComputePinHMAC(pin, s.hmacSecret)
+	expectedHMAC := ComputePinHMAC(pin, s.getHMACSecret())
 	if !ConstantTimeEqual(user.PinHMAC.String, expectedHMAC) {
 		return nil, ErrInvalidCredentials
 	}

@@ -5,10 +5,13 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -159,6 +162,9 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/proktor/exams/{id}/token", s.instrument("proktor_exam_token", s.requireAdminCIDR(s.requireProktor(http.HandlerFunc(s.handleProktorExamToken)))))
 	s.mux.Handle("POST /api/admin/backup", s.instrument("admin_backup", s.requireAdminCIDR(s.requireAdmin(http.HandlerFunc(s.handleAdminBackup)))))
 	s.mux.Handle("GET /api/admin/backups", s.instrument("admin_backups", s.requireAdminCIDR(s.requireAdmin(http.HandlerFunc(s.handleAdminListBackups)))))
+	s.mux.Handle("GET /api/admin/backups/{filename}/download", s.instrument("admin_backup_download", s.requireAdminCIDR(s.requireAdmin(http.HandlerFunc(s.handleAdminDownloadBackup)))))
+	s.mux.Handle("POST /api/admin/backups/{filename}/restore", s.instrument("admin_backup_restore", s.requireAdminCIDR(s.requireAdmin(http.HandlerFunc(s.handleAdminRestoreBackup)))))
+	s.mux.Handle("POST /api/admin/restore/upload", s.instrument("admin_restore_upload", s.requireAdminCIDR(s.requireAdmin(http.HandlerFunc(s.handleAdminRestoreUpload)))))
 	s.mux.Handle("GET /setup", s.instrument("setup_page", s.requireAdminCIDR(http.HandlerFunc(s.handleSetupPage))))
 	s.mux.Handle("POST /api/setup", s.instrument("setup_create", s.requireAdminCIDR(http.HandlerFunc(s.handleSetupCreateAdmin))))
 	s.registerPanelRoutes()
@@ -640,6 +646,113 @@ func (s *Server) handleAdminListBackups(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"backups": list})
+}
+
+func (s *Server) handleAdminDownloadBackup(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("filename")
+	if !store.IsValidBackupFilename(name) {
+		writeError(w, http.StatusBadRequest, "nama berkas backup tidak valid")
+		return
+	}
+	fullPath := filepath.Join(s.backupDir, name)
+	if _, err := os.Stat(fullPath); err != nil {
+		writeError(w, http.StatusNotFound, "berkas backup tidak ditemukan")
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-sqlite3")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeFile(w, r, fullPath)
+}
+
+func (s *Server) finishLiveRestore(res *store.RestoreResult) {
+	if res.NewHMACSecret != "" {
+		s.authSvc.SetHMACSecret(res.NewHMACSecret)
+	}
+	s.examSvc.InvalidateExamCache(0)
+}
+
+func (s *Server) handleAdminRestoreBackup(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("filename")
+	if !store.IsValidBackupFilename(name) {
+		writeError(w, http.StatusBadRequest, "nama berkas backup tidak valid")
+		return
+	}
+	fullPath := filepath.Join(s.backupDir, name)
+	if _, err := os.Stat(fullPath); err != nil {
+		writeError(w, http.StatusNotFound, "berkas backup tidak ditemukan")
+		return
+	}
+	res, err := s.store.RestoreFromFile(r.Context(), fullPath, s.backupDir, s.backupKeep)
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidInput) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.logger.Error("restore backup failed", "file", name, "err", err)
+		writeError(w, http.StatusInternalServerError, "gagal melakukan restore database")
+		return
+	}
+	s.finishLiveRestore(res)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"restored":      true,
+		"restored_from": res.RestoredFrom,
+		"safety_backup": res.SafetyBackup,
+		"rows_restored": res.RowsRestored,
+	})
+}
+
+func (s *Server) handleAdminRestoreUpload(w http.ResponseWriter, r *http.Request) {
+	const maxUploadBytes = 100 << 20 // 100 MB max SQLite upload
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+64*1024)
+	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		writeError(w, http.StatusBadRequest, "berkas backup maksimal 100 MB")
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "field multipart 'file' wajib diisi")
+		return
+	}
+	defer file.Close()
+
+	if !strings.HasSuffix(strings.ToLower(header.Filename), ".db") {
+		writeError(w, http.StatusBadRequest, "berkas restore harus berekstensi .db")
+		return
+	}
+
+	tmpFile, err := os.CreateTemp("", "cat-restore-*.db")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "gagal menyiapkan berkas sementara restore")
+		return
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := io.Copy(tmpFile, io.LimitReader(file, maxUploadBytes+1)); err != nil {
+		_ = tmpFile.Close()
+		writeError(w, http.StatusBadRequest, "gagal membaca berkas upload")
+		return
+	}
+	_ = tmpFile.Close()
+
+	res, err := s.store.RestoreFromFile(r.Context(), tmpPath, s.backupDir, s.backupKeep)
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidInput) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.logger.Error("restore upload failed", "filename", header.Filename, "err", err)
+		writeError(w, http.StatusInternalServerError, "gagal melakukan restore database")
+		return
+	}
+	s.finishLiveRestore(res)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"restored":      true,
+		"restored_from": filepath.Base(header.Filename),
+		"safety_backup": res.SafetyBackup,
+		"rows_restored": res.RowsRestored,
+	})
 }
 
 func (s *Server) requireAdmin(next http.Handler) http.Handler {

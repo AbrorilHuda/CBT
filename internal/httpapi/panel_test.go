@@ -364,3 +364,100 @@ func TestPanelRBAC_StrictSeparationAdminGuruProktor(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminBackupDownloadAndLiveRestore(t *testing.T) {
+	env := setupTestEnv(t)
+	adminCookie := env.loginAdmin(t)
+
+	// 1. Create backup snapshot via POST /api/admin/backup
+	recB := httptest.NewRecorder()
+	reqB := httptest.NewRequest(http.MethodPost, "/api/admin/backup", nil)
+	reqB.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recB, reqB)
+	if recB.Code != http.StatusOK {
+		t.Fatalf("backup failed: %d %s", recB.Code, recB.Body.String())
+	}
+	var bOut struct {
+		Filename  string `json:"filename"`
+		SizeBytes int64  `json:"size_bytes"`
+		CreatedAt int64  `json:"created_at"`
+	}
+	_ = json.Unmarshal(recB.Body.Bytes(), &bOut)
+	if bOut.Filename == "" || bOut.SizeBytes <= 0 || bOut.CreatedAt <= 0 {
+		t.Fatalf("unexpected backup response: %+v", bOut)
+	}
+
+	// 2. Download backup & verify SQLite magic header
+	recDL := httptest.NewRecorder()
+	reqDL := httptest.NewRequest(http.MethodGet, "/api/admin/backups/"+bOut.Filename+"/download", nil)
+	reqDL.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recDL, reqDL)
+	if recDL.Code != http.StatusOK || !bytes.HasPrefix(recDL.Body.Bytes(), []byte("SQLite format 3\x00")) {
+		t.Fatalf("download backup failed or invalid sqlite header: code=%d len=%d", recDL.Code, recDL.Body.Len())
+	}
+	downloadedBytes := append([]byte(nil), recDL.Body.Bytes()...)
+
+	// 3. Mutate live DB (add temporary student TEMP99)
+	recAdd := httptest.NewRecorder()
+	reqAdd := httptest.NewRequest(http.MethodPost, "/api/panel/users", strings.NewReader(`{"nis":"TEMP99","nama":"Sementara","role":"murid"}`))
+	reqAdd.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recAdd, reqAdd)
+	if recAdd.Code != http.StatusCreated {
+		t.Fatalf("add temp student failed: %d %s", recAdd.Code, recAdd.Body.String())
+	}
+
+	// 4. Restore from existing backup -> TEMP99 disappears & safety backup is created & original PIN still works
+	recRes := httptest.NewRecorder()
+	reqRes := httptest.NewRequest(http.MethodPost, "/api/admin/backups/"+bOut.Filename+"/restore", nil)
+	reqRes.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recRes, reqRes)
+	if recRes.Code != http.StatusOK {
+		t.Fatalf("live restore failed: %d %s", recRes.Code, recRes.Body.String())
+	}
+	var resOut struct {
+		Restored     bool   `json:"restored"`
+		SafetyBackup string `json:"safety_backup"`
+		RowsRestored int64  `json:"rows_restored"`
+	}
+	_ = json.Unmarshal(recRes.Body.Bytes(), &resOut)
+	if !resOut.Restored || resOut.SafetyBackup == "" || resOut.RowsRestored == 0 {
+		t.Fatalf("unexpected restore response: %+v", resOut)
+	}
+
+	// Verify TEMP99 is gone
+	recList := httptest.NewRecorder()
+	reqList := httptest.NewRequest(http.MethodGet, "/api/panel/users?role=murid&q=TEMP99", nil)
+	reqList.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recList, reqList)
+	if strings.Contains(recList.Body.String(), "TEMP99") {
+		t.Fatalf("TEMP99 should be gone after restoring pre-mutation backup: %s", recList.Body.String())
+	}
+
+	// Verify original student PIN still logs in cleanly after live restore
+	recStu := env.loginStudentDevice(t, "NIS0001", env.pins["NIS0001"], env.token, "post-restore-hp")
+	if recStu.Code != http.StatusOK {
+		t.Fatalf("student login after live restore failed: %d %s", recStu.Code, recStu.Body.String())
+	}
+
+	// 5. Reject non-SQLite file uploaded to /api/admin/restore/upload (400), accept valid .db upload (200)
+	uploadRestore := func(fname string, content []byte) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		fw, _ := mw.CreateFormFile("file", fname)
+		_, _ = fw.Write(content)
+		_ = mw.Close()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/admin/restore/upload", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.AddCookie(adminCookie)
+		env.handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rBad := uploadRestore("corrupt.db", []byte("not a sqlite file")); rBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on corrupt .db upload, got %d %s", rBad.Code, rBad.Body.String())
+	}
+	if rGood := uploadRestore("usb-backup.db", downloadedBytes); rGood.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid .db upload restore, got %d %s", rGood.Code, rGood.Body.String())
+	}
+}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type ChangeEvent } from 'react';
 import { formatBytes } from '../lib/format';
 import {
   panelApi,
@@ -18,6 +18,7 @@ export function SystemTab({ isAdmin, overview, exams, onRefreshOverview }: Syste
   const [backups, setBackups] = useState<BackupEntry[]>([]);
   const [loadingBackups, setLoadingBackups] = useState(false);
   const [busyBackup, setBusyBackup] = useState(false);
+  const [busyRestore, setBusyRestore] = useState('');
   const [busyGladi, setBusyGladi] = useState(false);
   const [gladiExamId, setGladiExamId] = useState<number>(overview?.gladi.exam_id || 0);
   const [msg, setMsg] = useState('');
@@ -52,12 +53,67 @@ export function SystemTab({ isAdmin, overview, exams, onRefreshOverview }: Syste
     setErrMsg('');
     try {
       const created = await panelApi.createBackupNow();
-      setMsg(`Backup konsisten (VACUUM INTO) berhasil dibuat: ${created.name} (${formatBytes(created.size_bytes)}).`);
+      setMsg(
+        `Backup konsisten (VACUUM INTO) berhasil dibuat: ${created.filename} (${formatBytes(created.size_bytes)}).`,
+      );
       await loadBackups();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Gagal membuat backup');
     } finally {
       setBusyBackup(false);
+    }
+  };
+
+  const handleRestoreExisting = async (filename: string) => {
+    const ok = window.confirm(
+      `RESTORE DATABASE dari "${filename}"?\n\n` +
+        `• Seluruh data ujian, soal, peserta, dan jawaban saat ini akan digantikan oleh isi backup tersebut.\n` +
+        `• Server akan otomatis membuat backup pengaman terlebih dahulu sebelum menimpa data.\n\n` +
+        `Lanjutkan restore sekarang?`,
+    );
+    if (!ok) return;
+    setBusyRestore(filename);
+    setMsg('');
+    setErrMsg('');
+    try {
+      const res = await panelApi.restoreBackup(filename);
+      setMsg(
+        `Restore berhasil dari ${res.restored_from} (${res.rows_restored} baris dipulihkan` +
+          `${res.safety_backup ? `, backup pengaman: ${res.safety_backup}` : ''}). Memuat ulang data...`,
+      );
+      await Promise.all([loadBackups(), onRefreshOverview()]);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Gagal melakukan restore database');
+    } finally {
+      setBusyRestore('');
+    }
+  };
+
+  const handleRestoreUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const ok = window.confirm(
+      `RESTORE DATABASE dari berkas "${file.name}" (${formatBytes(file.size)})?\n\n` +
+        `• Berkas akan diperiksa integritas SQLite-nya terlebih dahulu.\n` +
+        `• Backup pengaman dari database saat ini dibuat otomatis sebelum restore.\n\n` +
+        `Lanjutkan restore?`,
+    );
+    if (!ok) return;
+    setBusyRestore('upload');
+    setMsg('');
+    setErrMsg('');
+    try {
+      const res = await panelApi.restoreFromUpload(file);
+      setMsg(
+        `Restore dari berkas "${res.restored_from}" berhasil (${res.rows_restored} baris dipulihkan` +
+          `${res.safety_backup ? `, backup pengaman: ${res.safety_backup}` : ''}).`,
+      );
+      await Promise.all([loadBackups(), onRefreshOverview()]);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Gagal melakukan restore dari berkas upload');
+    } finally {
+      setBusyRestore('');
     }
   };
 
@@ -197,19 +253,34 @@ export function SystemTab({ isAdmin, overview, exams, onRefreshOverview }: Syste
         <section className="panel-card">
           <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
             <div>
-              <strong>Backup Database Konsisten (SQLite VACUUM INTO)</strong>
+              <strong>Backup &amp; Restore Database Konsisten (SQLite VACUUM INTO)</strong>
               <p className="panel-section-sub">
-                Jangan pernah menyalin file <code>cat.db</code> secara manual saat server hidup. Gunakan tombol ini.
+                Jangan menyalin file <code>cat.db</code> manual saat server hidup. Gunakan backup, unduh, atau restore aman di sini (backup pengaman dibuat otomatis sebelum restore).
               </p>
             </div>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={busyBackup}
-              onClick={() => void handleBackupNow()}
-            >
-              {busyBackup ? 'Membuat Backup...' : 'Buat Backup Sekarang'}
-            </button>
+            <div className="toolbar-row">
+              <label
+                className="btn btn-secondary btn-sm"
+                style={{ cursor: busyRestore ? 'not-allowed' : 'pointer', opacity: busyRestore ? 0.6 : 1 }}
+              >
+                {busyRestore === 'upload' ? 'Merestore...' : 'Restore dari File (.db)'}
+                <input
+                  type="file"
+                  accept=".db"
+                  disabled={Boolean(busyRestore) || busyBackup}
+                  style={{ display: 'none' }}
+                  onChange={(e) => void handleRestoreUpload(e)}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={busyBackup || Boolean(busyRestore)}
+                onClick={() => void handleBackupNow()}
+              >
+                {busyBackup ? 'Membuat Backup...' : 'Buat Backup Sekarang'}
+              </button>
+            </div>
           </div>
 
           <div className="table-scroll">
@@ -219,28 +290,50 @@ export function SystemTab({ isAdmin, overview, exams, onRefreshOverview }: Syste
                   <th>Nama Berkas Backup</th>
                   <th>Ukuran</th>
                   <th>Waktu Dibuat</th>
+                  <th>Aksi</th>
                 </tr>
               </thead>
               <tbody>
                 {loadingBackups ? (
                   <tr>
-                    <td colSpan={3} style={{ textAlign: 'center', padding: 18 }}>
+                    <td colSpan={4} style={{ textAlign: 'center', padding: 18 }}>
                       Memuat daftar backup...
                     </td>
                   </tr>
                 ) : backups.length === 0 ? (
                   <tr>
-                    <td colSpan={3} style={{ textAlign: 'center', padding: 20, color: 'var(--ink-muted)' }}>
-                      Belum ada berkas backup. Klik <strong>Buat Backup Sekarang</strong>.
+                    <td colSpan={4} style={{ textAlign: 'center', padding: 20, color: 'var(--ink-muted)' }}>
+                      Belum ada berkas backup. Klik <strong>Buat Backup Sekarang</strong> atau <strong>Restore dari File (.db)</strong>.
                     </td>
                   </tr>
                 ) : (
                   backups.map((b) => (
-                    <tr key={b.name}>
-                      <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{b.name}</td>
+                    <tr key={b.filename}>
+                      <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{b.filename}</td>
                       <td>{formatBytes(b.size_bytes)}</td>
                       <td style={{ fontSize: '0.86rem', color: 'var(--ink-secondary)' }}>
-                        {new Date(b.mod_time).toLocaleString('id-ID')}
+                        {b.created_at > 0
+                          ? new Date(b.created_at * 1000).toLocaleString('id-ID')
+                          : '—'}
+                      </td>
+                      <td>
+                        <div className="toolbar-row" style={{ gap: 6 }}>
+                          <a
+                            href={panelApi.backupDownloadUrl(b.filename)}
+                            className="btn btn-secondary btn-sm"
+                            style={{ textDecoration: 'none' }}
+                          >
+                            Unduh
+                          </a>
+                          <button
+                            type="button"
+                            className="btn btn-danger-outline btn-sm"
+                            disabled={Boolean(busyRestore) || busyBackup}
+                            onClick={() => void handleRestoreExisting(b.filename)}
+                          >
+                            {busyRestore === b.filename ? 'Merestore...' : 'Restore'}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))

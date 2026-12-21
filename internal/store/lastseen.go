@@ -118,6 +118,17 @@ func (t *LastSeenTracker) DeleteUser(userID int64) {
 	t.mu.Unlock()
 }
 
+// ClearAll drops all in-memory presence and dirty heartbeat entries (used after live DB restore).
+func (t *LastSeenTracker) ClearAll() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.byUser = make(map[int64]userPresence)
+	t.dirty = make(map[string]int64)
+	t.mu.Unlock()
+}
+
 // EffectiveLastSeen returns the freshest known last_seen for userID by combining the DB row
 // with the in-memory presence map (so takeover checks never miss an unflushed heartbeat).
 func (t *LastSeenTracker) EffectiveLastSeen(userID int64, existingTokenHash string, dbLastSeen int64) int64 {
