@@ -234,6 +234,18 @@ textarea:focus-visible {
   border-color: var(--warn-border);
   color: var(--warn);
 }
+.badge-danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+button.badge {
+  cursor: pointer;
+  transition: filter 120ms ease, transform 100ms ease;
+}
+button.badge:hover {
+  filter: brightness(0.95);
+}
 
 /* ---------- Centered Loading Screen ---------- */
 .boot-screen {
@@ -698,6 +710,17 @@ textarea:focus-visible {
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
+}
+
+.anti-cheat-nosel .question-sheet {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.anti-cheat-nosel textarea,
+.anti-cheat-nosel input {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .exam-header {

@@ -76,6 +76,22 @@ export interface AnswerApplyResult {
   seq: number;
 }
 
+export interface AntiCheatConfig {
+  enabled: boolean;
+  require_fullscreen: boolean;
+  sound_alert: boolean;
+  grace_seconds: number;
+  max_violations: number;
+}
+
+export interface ViolationRecordResponse {
+  violation_count: number;
+  total_violations: number;
+  max_violations: number;
+  locked: boolean;
+  locked_reason?: string;
+}
+
 export interface StartResponse {
   session_id: number;
   exam_id: number;
@@ -85,6 +101,10 @@ export interface StartResponse {
   started_at: number | null;
   deadline_at: number | null;
   remaining_seconds: number;
+  anti_cheat?: AntiCheatConfig;
+  violation_count?: number;
+  locked?: boolean;
+  locked_reason?: string;
   urutan_soal: number[];
   questions: StudentQuestion[];
   media_manifest: MediaManifestItem[];
@@ -99,6 +119,10 @@ export interface ReadyResponse {
   deadline_at: number;
   remaining_seconds: number;
   server_time: number;
+  anti_cheat?: AntiCheatConfig;
+  violation_count?: number;
+  locked?: boolean;
+  locked_reason?: string;
 }
 
 export interface SaveAnswersResponse {
@@ -111,6 +135,9 @@ export interface HeartbeatResponse {
   remaining_seconds: number;
   status: SessionStatus;
   server_time: number;
+  violation_count?: number;
+  locked?: boolean;
+  locked_reason?: string;
 }
 
 export interface SubmitResponse {

@@ -26,6 +26,7 @@ var (
 	ErrExamNotOpen     = errors.New("exam is outside its allowed time window")
 	ErrAnswerTooLong   = errors.New("answer exceeds maximum allowed length")
 	ErrInvalidSeq      = errors.New("answer seq must be >= 1")
+	ErrSessionLocked   = errors.New("session locked by anti-cheat: ask proctor to unlock")
 )
 
 // StudentQuestion is the student-facing projection of a question.
@@ -129,18 +130,22 @@ type MeSessionSummary struct {
 // started_at and deadline_at are null and the timer is NOT running; remaining_seconds then equals durasi_detik.
 // Questions are already ordered in the student's shuffled sequence; urutan_soal is provided for reference only.
 type StartResponse struct {
-	SessionID        int64               `json:"session_id"`
-	ExamID           int64               `json:"exam_id"`
-	Judul            string              `json:"judul"`
-	Status           string              `json:"status"`
-	DurasiDetik      int64               `json:"durasi_detik"`
-	StartedAt        *int64              `json:"started_at"`
-	DeadlineAt       *int64              `json:"deadline_at"`
-	RemainingSeconds int64               `json:"remaining_seconds"`
-	UrutanSoal       []int64             `json:"urutan_soal"`
-	Questions        []StudentQuestion   `json:"questions"`
-	MediaManifest    []MediaManifestItem `json:"media_manifest"`
-	Answers          []SavedAnswer       `json:"answers"`
+	SessionID        int64                 `json:"session_id"`
+	ExamID           int64                 `json:"exam_id"`
+	Judul            string                `json:"judul"`
+	Status           string                `json:"status"`
+	DurasiDetik      int64                 `json:"durasi_detik"`
+	StartedAt        *int64                `json:"started_at"`
+	DeadlineAt       *int64                `json:"deadline_at"`
+	RemainingSeconds int64                 `json:"remaining_seconds"`
+	AntiCheat        store.AntiCheatConfig `json:"anti_cheat"`
+	ViolationCount   int                   `json:"violation_count"`
+	Locked           bool                  `json:"locked"`
+	LockedReason     string                `json:"locked_reason,omitempty"`
+	UrutanSoal       []int64               `json:"urutan_soal"`
+	Questions        []StudentQuestion     `json:"questions"`
+	MediaManifest    []MediaManifestItem   `json:"media_manifest"`
+	Answers          []SavedAnswer         `json:"answers"`
 }
 
 type Service struct {
@@ -318,6 +323,10 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 		StartedAt:        int64Ptr(sess.StartedAt.Int64, sess.StartedAt.Valid),
 		DeadlineAt:       int64Ptr(sess.DeadlineAt.Int64, sess.DeadlineAt.Valid),
 		RemainingSeconds: remainingSeconds(sess, durasiDetik(ex), nowUnix),
+		AntiCheat:        store.ParseAntiCheatConfig(ex.SettingsJSON),
+		ViolationCount:   sess.ViolationCount,
+		Locked:           sess.LockedReason != "",
+		LockedReason:     sess.LockedReason,
 		UrutanSoal:       order,
 		Questions:        orderedQuestions,
 		MediaManifest:    bundle.mediaManifest,
@@ -326,13 +335,17 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 }
 
 type ReadyResponse struct {
-	SessionID        int64  `json:"session_id"`
-	Status           string `json:"status"`
-	DurasiDetik      int64  `json:"durasi_detik"`
-	StartedAt        *int64 `json:"started_at"`
-	DeadlineAt       *int64 `json:"deadline_at"`
-	RemainingSeconds int64  `json:"remaining_seconds"`
-	ServerTime       int64  `json:"server_time"`
+	SessionID        int64                 `json:"session_id"`
+	Status           string                `json:"status"`
+	DurasiDetik      int64                 `json:"durasi_detik"`
+	StartedAt        *int64                `json:"started_at"`
+	DeadlineAt       *int64                `json:"deadline_at"`
+	RemainingSeconds int64                 `json:"remaining_seconds"`
+	ServerTime       int64                 `json:"server_time"`
+	AntiCheat        store.AntiCheatConfig `json:"anti_cheat"`
+	ViolationCount   int                   `json:"violation_count"`
+	Locked           bool                  `json:"locked"`
+	LockedReason     string                `json:"locked_reason,omitempty"`
 }
 
 // Ready starts the exam timer. Idempotent: the first call fixes started_at/deadline_at, later calls return the same values.
@@ -354,6 +367,10 @@ func (s *Service) Ready(ctx context.Context, sessionID, userID int64) (*ReadyRes
 		DeadlineAt:       int64Ptr(sess.DeadlineAt.Int64, sess.DeadlineAt.Valid),
 		RemainingSeconds: remainingSeconds(sess, durasiDetik(ex), nowUnix),
 		ServerTime:       nowUnix,
+		AntiCheat:        store.ParseAntiCheatConfig(ex.SettingsJSON),
+		ViolationCount:   sess.ViolationCount,
+		Locked:           sess.LockedReason != "",
+		LockedReason:     sess.LockedReason,
 	}, nil
 }
 
@@ -373,6 +390,8 @@ func mapStoreErr(err error) error {
 		return ErrAnswerTooLong
 	case errors.Is(err, store.ErrInvalidSeq):
 		return ErrInvalidSeq
+	case errors.Is(err, store.ErrSessionLocked):
+		return ErrSessionLocked
 	}
 	return err
 }
@@ -450,6 +469,9 @@ type HeartbeatResponse struct {
 	RemainingSeconds int64  `json:"remaining_seconds"`
 	Status           string `json:"status"`
 	ServerTime       int64  `json:"server_time"`
+	ViolationCount   int    `json:"violation_count"`
+	Locked           bool   `json:"locked"`
+	LockedReason     string `json:"locked_reason,omitempty"`
 }
 
 func (s *Service) Heartbeat(ctx context.Context, sessionID, userID int64, tokenHash string) (*HeartbeatResponse, error) {
@@ -478,7 +500,18 @@ func (s *Service) Heartbeat(ctx context.Context, sessionID, userID int64, tokenH
 		RemainingSeconds: remainingSeconds(sess, dur, nowUnix),
 		Status:           sess.Status,
 		ServerTime:       nowUnix,
+		ViolationCount:   sess.ViolationCount,
+		Locked:           sess.LockedReason != "",
+		LockedReason:     sess.LockedReason,
 	}, nil
+}
+
+func (s *Service) RecordViolation(ctx context.Context, sessionID, userID int64, kind string, durationSec int, detail string) (*store.ViolationRecordResult, error) {
+	res, err := s.store.RecordViolation(ctx, sessionID, userID, kind, durationSec, detail, s.now().Unix())
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	return res, nil
 }
 
 type SubmitResponse struct {

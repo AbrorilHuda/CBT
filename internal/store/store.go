@@ -30,6 +30,7 @@ var (
 	ErrExamNotOpen     = errors.New("exam is outside its allowed time window")
 	ErrAnswerTooLong   = errors.New("answer exceeds maximum allowed length")
 	ErrInvalidSeq      = errors.New("answer seq must be >= 1")
+	ErrSessionLocked   = errors.New("session locked by anti-cheat: ask proctor to unlock")
 	ErrSetupCompleted  = errors.New("initial admin already exists")
 )
 
@@ -488,7 +489,7 @@ func (s *Store) EnsureHMACSecret(ctx context.Context, override string) (string, 
 	return s.GetSetting(ctx, "hmac_secret")
 }
 
-const sessionCols = `id, exam_id, user_id, created_at, started_at, deadline_at, urutan_soal_json, status, skor`
+const sessionCols = `id, exam_id, user_id, created_at, started_at, deadline_at, urutan_soal_json, status, skor, violation_count, locked_reason`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -496,7 +497,7 @@ type rowScanner interface {
 
 func scanSession(row rowScanner) (*ExamSession, error) {
 	var es ExamSession
-	if err := row.Scan(&es.ID, &es.ExamID, &es.UserID, &es.CreatedAt, &es.StartedAt, &es.DeadlineAt, &es.UrutanSoalJSON, &es.Status, &es.Skor); err != nil {
+	if err := row.Scan(&es.ID, &es.ExamID, &es.UserID, &es.CreatedAt, &es.StartedAt, &es.DeadlineAt, &es.UrutanSoalJSON, &es.Status, &es.Skor, &es.ViolationCount, &es.LockedReason); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -892,10 +893,10 @@ func (s *Store) UpsertAnswers(ctx context.Context, sessionID, userID int64, item
 	err = s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
 		var ownerID int64
 		var deadline sql.NullInt64
-		var status string
+		var status, lockedReason string
 		qErr := tx.QueryRow(
-			`SELECT user_id, deadline_at, status FROM exam_sessions WHERE id = ?`, sessionID,
-		).Scan(&ownerID, &deadline, &status)
+			`SELECT user_id, deadline_at, status, locked_reason FROM exam_sessions WHERE id = ?`, sessionID,
+		).Scan(&ownerID, &deadline, &status, &lockedReason)
 		if errors.Is(qErr, sql.ErrNoRows) {
 			return OpError{Err: ErrNotFound}
 		}
@@ -907,6 +908,9 @@ func (s *Store) UpsertAnswers(ctx context.Context, sessionID, userID int64, item
 		}
 		if status == StatusMenungguSiap {
 			return OpError{Err: ErrSessionNotReady}
+		}
+		if lockedReason != "" {
+			return OpError{Err: ErrSessionLocked}
 		}
 		if status != StatusBerjalan || !deadline.Valid || nowUnix > deadline.Int64+toleranceSec {
 			return OpError{Err: ErrSessionClosed}

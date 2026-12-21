@@ -1,8 +1,17 @@
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import { MathContent } from '../components/MathContent';
 import { formatExamWindow } from '../lib/format';
+import type { AntiCheatConfig } from '../types';
 import { panelApi, type PanelExam, type PanelQuestion } from './panelApi';
 import { RichTextEditor } from './RichTextEditor';
+
+const DEFAULT_ANTICHEAT: AntiCheatConfig = {
+  enabled: true,
+  require_fullscreen: true,
+  sound_alert: true,
+  grace_seconds: 3,
+  max_violations: 3,
+};
 
 interface ExamsTabProps {
   exams: PanelExam[];
@@ -79,6 +88,7 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
   const [exToken, setExToken] = useState('');
   const [exTokenActive, setExTokenActive] = useState(false);
   const [exAturan, setExAturan] = useState('');
+  const [exAntiCheat, setExAntiCheat] = useState<AntiCheatConfig>(DEFAULT_ANTICHEAT);
   const [savingExam, setSavingExam] = useState(false);
 
   // Question form modal (zero-HTML visual UX!)
@@ -126,6 +136,7 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
     setExAturan(
       '<p><strong>Petunjuk Ujian:</strong></p><ol><li>Bacalah basmalah sebelum memulai.</li><li>Jawaban tersimpan otomatis ke server sekolah.</li><li>Jangan berpindah perangkat tanpa izin pengawas.</li></ol>',
     );
+    setExAntiCheat({ ...DEFAULT_ANTICHEAT });
     setExamModalOpen(true);
   };
 
@@ -138,6 +149,7 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
     setExToken(ex.token);
     setExTokenActive(ex.token_active);
     setExAturan(ex.aturan || '');
+    setExAntiCheat(ex.anti_cheat ? { ...ex.anti_cheat } : { ...DEFAULT_ANTICHEAT });
     setExamModalOpen(true);
   };
 
@@ -155,6 +167,7 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
       token: exToken.trim().toUpperCase(),
       token_active: exTokenActive,
       aturan: exAturan,
+      anti_cheat: exAntiCheat,
     };
     try {
       if (editingExam) {
@@ -637,6 +650,79 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                   allowMath={false}
                   allowTable={false}
                 />
+              </div>
+
+              <div className="preview-box" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <strong style={{ fontSize: '0.88rem' }}>Pengawasan &amp; Anti-Curang</strong>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.88rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={exAntiCheat.enabled}
+                    onChange={(e) => setExAntiCheat((p) => ({ ...p, enabled: e.target.checked }))}
+                  />
+                  Deteksi pindah tab/aplikasi &amp; blokir copy-paste soal
+                </label>
+
+                {exAntiCheat.enabled && (
+                  <>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.88rem' }}>
+                      <input
+                        type="checkbox"
+                        checked={exAntiCheat.require_fullscreen}
+                        onChange={(e) =>
+                          setExAntiCheat((p) => ({ ...p, require_fullscreen: e.target.checked }))
+                        }
+                      />
+                      Wajib Layar Penuh (Fullscreen di Laptop &amp; Android)
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.88rem' }}>
+                      <input
+                        type="checkbox"
+                        checked={exAntiCheat.sound_alert}
+                        onChange={(e) =>
+                          setExAntiCheat((p) => ({ ...p, sound_alert: e.target.checked }))
+                        }
+                      />
+                      Bunyikan suara peringatan di HP/laptop santri saat keluar layar
+                    </label>
+                    <div className="form-grid-2">
+                      <div className="field">
+                        <label>Toleransi keluar sebentar (detik)</label>
+                        <input
+                          className="input"
+                          style={{ minHeight: 38 }}
+                          type="number"
+                          min={1}
+                          max={30}
+                          value={exAntiCheat.grace_seconds}
+                          onChange={(e) =>
+                            setExAntiCheat((p) => ({
+                              ...p,
+                              grace_seconds: Math.max(1, Number(e.target.value) || 3),
+                            }))
+                          }
+                        />
+                      </div>
+                      <div className="field">
+                        <label>Kunci layar otomatis setelah (0 = hanya peringatan)</label>
+                        <input
+                          className="input"
+                          style={{ minHeight: 38 }}
+                          type="number"
+                          min={0}
+                          max={20}
+                          value={exAntiCheat.max_violations}
+                          onChange={(e) =>
+                            setExAntiCheat((p) => ({
+                              ...p,
+                              max_violations: Math.max(0, Number(e.target.value) || 0),
+                            }))
+                          }
+                        />
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
 
               <div className="modal-actions">

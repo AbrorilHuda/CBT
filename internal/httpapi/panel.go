@@ -48,8 +48,9 @@ func (s *Server) registerPanelRoutes() {
 	s.mux.Handle("POST /api/panel/users/{id}/reset-pin", proktor("panel_users_reset_pin", s.handlePanelResetStudentPIN))
 	s.mux.Handle("DELETE /api/panel/users/{id}", adminOnly("panel_users_delete", s.handlePanelDeleteUser))
 
-	// Live Proctor Monitor (admin & proktor)
+	// Live Proctor Monitor & Violation Logs (admin & proktor)
 	s.mux.Handle("GET /api/panel/exams/{id}/monitor", proktor("panel_exams_monitor", s.handlePanelExamMonitor))
+	s.mux.Handle("GET /api/panel/sessions/{id}/violations", proktor("panel_session_violations", s.handlePanelListSessionViolations))
 
 	// Exam authoring, Question Bank (contains answer keys), & Media Upload (admin & guru)
 	s.mux.Handle("POST /api/panel/exams", guru("panel_exams_create", s.handlePanelCreateExam))
@@ -320,13 +321,14 @@ func (s *Server) handlePanelListExams(w http.ResponseWriter, r *http.Request) {
 }
 
 type panelExamReq struct {
-	Judul       string `json:"judul"`
-	DurasiMenit int    `json:"durasi_menit"`
-	Mulai       int64  `json:"mulai"`
-	Selesai     int64  `json:"selesai"`
-	Token       string `json:"token"`
-	TokenActive bool   `json:"token_active"`
-	Aturan      string `json:"aturan"`
+	Judul       string                 `json:"judul"`
+	DurasiMenit int                    `json:"durasi_menit"`
+	Mulai       int64                  `json:"mulai"`
+	Selesai     int64                  `json:"selesai"`
+	Token       string                 `json:"token"`
+	TokenActive bool                   `json:"token_active"`
+	Aturan      string                 `json:"aturan"`
+	AntiCheat   *store.AntiCheatConfig `json:"anti_cheat"`
 }
 
 func (s *Server) handlePanelCreateExam(w http.ResponseWriter, r *http.Request) {
@@ -357,6 +359,11 @@ func (s *Server) handlePanelCreateExam(w http.ResponseWriter, r *http.Request) {
 	if req.Selesai <= req.Mulai {
 		req.Selesai = req.Mulai + 86400
 	}
+	ac := store.DefaultAntiCheatConfig()
+	if req.AntiCheat != nil {
+		ac = *req.AntiCheat
+	}
+	settingsJSON := store.MergeAntiCheatIntoSettings("", ac)
 	ex, err := s.store.CreateExam(r.Context(), store.Exam{
 		Judul:        req.Judul,
 		DurasiMenit:  req.DurasiMenit,
@@ -365,7 +372,7 @@ func (s *Server) handlePanelCreateExam(w http.ResponseWriter, r *http.Request) {
 		Token:        req.Token,
 		TokenActive:  req.TokenActive,
 		Aturan:       exam.SanitizeQuestionHTML(req.Aturan),
-		SettingsJSON: `{"acak_soal":true}`,
+		SettingsJSON: settingsJSON,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidInput) {
@@ -385,6 +392,7 @@ func (s *Server) handlePanelCreateExam(w http.ResponseWriter, r *http.Request) {
 		"token":        ex.Token,
 		"token_active": ex.TokenActive,
 		"aturan":       ex.Aturan,
+		"anti_cheat":   store.ParseAntiCheatConfig(ex.SettingsJSON),
 	})
 }
 
@@ -400,29 +408,34 @@ func (s *Server) handlePanelUpdateExam(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	if actor != nil && actor.Role == "guru" {
-		// Preserve existing proctor token and active state when guru edits exam metadata/rules
-		cur, err := s.store.GetExamByID(r.Context(), examID)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				writeError(w, http.StatusNotFound, "ujian tidak ditemukan")
-				return
-			}
-			writeError(w, http.StatusInternalServerError, "internal server error")
+	cur, err := s.store.GetExamByID(r.Context(), examID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "ujian tidak ditemukan")
 			return
 		}
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	if actor != nil && actor.Role == "guru" {
+		// Preserve existing proctor token and active state when guru edits exam metadata/rules
 		req.Token = cur.Token
 		req.TokenActive = cur.TokenActive
 	}
+	settingsJSON := cur.SettingsJSON
+	if req.AntiCheat != nil {
+		settingsJSON = store.MergeAntiCheatIntoSettings(cur.SettingsJSON, *req.AntiCheat)
+	}
 	ex, err := s.store.UpdateExam(r.Context(), store.Exam{
-		ID:          examID,
-		Judul:       req.Judul,
-		DurasiMenit: req.DurasiMenit,
-		Mulai:       req.Mulai,
-		Selesai:     req.Selesai,
-		Token:       req.Token,
-		TokenActive: req.TokenActive,
-		Aturan:      exam.SanitizeQuestionHTML(req.Aturan),
+		ID:           examID,
+		Judul:        req.Judul,
+		DurasiMenit:  req.DurasiMenit,
+		Mulai:        req.Mulai,
+		Selesai:      req.Selesai,
+		Token:        req.Token,
+		TokenActive:  req.TokenActive,
+		Aturan:       exam.SanitizeQuestionHTML(req.Aturan),
+		SettingsJSON: settingsJSON,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -447,6 +460,7 @@ func (s *Server) handlePanelUpdateExam(w http.ResponseWriter, r *http.Request) {
 		"token":        ex.Token,
 		"token_active": ex.TokenActive,
 		"aturan":       ex.Aturan,
+		"anti_cheat":   store.ParseAntiCheatConfig(ex.SettingsJSON),
 	})
 }
 
@@ -503,10 +517,26 @@ func (s *Server) handlePanelExamMonitor(w http.ResponseWriter, r *http.Request) 
 			"durasi_menit": ex.DurasiMenit,
 			"token":        ex.Token,
 			"token_active": ex.TokenActive,
+			"anti_cheat":   store.ParseAntiCheatConfig(ex.SettingsJSON),
 		},
 		"participants": rows,
 		"server_time":  nowUnix,
 	})
+}
+
+func (s *Server) handlePanelListSessionViolations(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	list, err := s.store.ListSessionViolations(r.Context(), sessionID)
+	if err != nil {
+		s.logger.Error("list session violations failed", "session_id", sessionID, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"violations": list})
 }
 
 // --- Questions & Media ---

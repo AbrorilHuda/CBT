@@ -1,6 +1,10 @@
 package store
 
-import "database/sql"
+import (
+	"database/sql"
+	"encoding/json"
+	"strings"
+)
 
 // ValidRoles, ValidSessionStatuses, ValidQuestionTypes, and ValidKoreksiStatuses enforce
 // domain values in Go code (replacing brittle SQLite CHECK constraints).
@@ -91,6 +95,75 @@ const (
 	StatusMenungguKoreksi = "menunggu_koreksi"
 )
 
+// AntiCheatConfig controls client-side and server-enforced exam supervision per exam.
+type AntiCheatConfig struct {
+	Enabled           bool `json:"enabled"`
+	RequireFullscreen bool `json:"require_fullscreen"`
+	SoundAlert        bool `json:"sound_alert"`
+	GraceSeconds      int  `json:"grace_seconds"`
+	MaxViolations     int  `json:"max_violations"` // 0 = warn & log only; >=1 = lock session until proktor unlocks
+}
+
+func DefaultAntiCheatConfig() AntiCheatConfig {
+	return AntiCheatConfig{
+		Enabled:           true,
+		RequireFullscreen: true,
+		SoundAlert:        true,
+		GraceSeconds:      3,
+		MaxViolations:     3,
+	}
+}
+
+// ParseAntiCheatConfig extracts anti_cheat settings from exams.settings_json with safe defaults.
+func ParseAntiCheatConfig(settingsJSON string) AntiCheatConfig {
+	cfg := DefaultAntiCheatConfig()
+	if strings.TrimSpace(settingsJSON) == "" {
+		return cfg
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(settingsJSON), &root); err != nil {
+		return cfg
+	}
+	raw, ok := root["anti_cheat"]
+	if !ok || len(raw) == 0 {
+		return cfg
+	}
+	_ = json.Unmarshal(raw, &cfg)
+	if cfg.GraceSeconds < 1 {
+		cfg.GraceSeconds = 1
+	}
+	if cfg.GraceSeconds > 30 {
+		cfg.GraceSeconds = 30
+	}
+	if cfg.MaxViolations < 0 {
+		cfg.MaxViolations = 0
+	}
+	if cfg.MaxViolations > 50 {
+		cfg.MaxViolations = 50
+	}
+	return cfg
+}
+
+// MergeAntiCheatIntoSettings merges anti_cheat into an exam's settings_json without losing other keys.
+func MergeAntiCheatIntoSettings(settingsJSON string, cfg AntiCheatConfig) string {
+	root := map[string]any{"acak_soal": true}
+	if strings.TrimSpace(settingsJSON) != "" {
+		_ = json.Unmarshal([]byte(settingsJSON), &root)
+	}
+	if cfg.GraceSeconds < 1 {
+		cfg.GraceSeconds = 1
+	}
+	if cfg.MaxViolations < 0 {
+		cfg.MaxViolations = 0
+	}
+	root["anti_cheat"] = cfg
+	b, err := json.Marshal(root)
+	if err != nil {
+		return `{"acak_soal":true}`
+	}
+	return string(b)
+}
+
 type ExamSession struct {
 	ID             int64
 	ExamID         int64
@@ -101,6 +174,19 @@ type ExamSession struct {
 	UrutanSoalJSON string
 	Status         string
 	Skor           sql.NullFloat64
+	ViolationCount int
+	LockedReason   string
+}
+
+type SessionViolation struct {
+	ID          int64  `json:"id"`
+	SessionID   int64  `json:"session_id"`
+	UserID      int64  `json:"user_id"`
+	ExamID      int64  `json:"exam_id"`
+	Kind        string `json:"kind"`
+	DurationSec int    `json:"duration_sec"`
+	Detail      string `json:"detail"`
+	CreatedAt   int64  `json:"created_at"`
 }
 
 type Answer struct {

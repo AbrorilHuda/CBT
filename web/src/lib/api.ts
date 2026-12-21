@@ -7,6 +7,7 @@ import type {
   SavedAnswer,
   StartResponse,
   SubmitResponse,
+  ViolationRecordResponse,
 } from '../types';
 
 const CSRF_HEADER = { 'X-CAT-Client': 'cat-student-web' };
@@ -213,6 +214,18 @@ export async function sendHeartbeat(sessionId: number): Promise<HeartbeatRespons
   return requestJSON<HeartbeatResponse>(`/api/sessions/${sessionId}/heartbeat`, {
     method: 'POST',
     retries: 1,
+    timeoutMs: 8000,
+  });
+}
+
+export async function reportViolation(
+  sessionId: number,
+  payload: { kind: string; duration_sec: number; detail?: string },
+): Promise<ViolationRecordResponse> {
+  return requestJSON<ViolationRecordResponse>(`/api/sessions/${sessionId}/violation`, {
+    method: 'POST',
+    body: payload,
+    retries: 2,
     timeoutMs: 8000,
   });
 }

@@ -7,6 +7,7 @@ import {
   startExam,
 } from '../lib/api';
 import { formatBytes, formatDurationLabel, formatExamWindow, friendlyErrorMessage } from '../lib/format';
+import { unlockAudio } from '../lib/sound';
 import type { ExamInfo, MeSessionSummary, ReadyResponse, StartResponse, UserSummary } from '../types';
 import { MathContent } from './MathContent';
 
@@ -44,6 +45,7 @@ export function InstructionView({
 
   const handleStartFlow = async () => {
     if (loading) return;
+    unlockAudio();
     setLoading(true);
     setErrorMsg('');
     setProgress({
@@ -103,6 +105,18 @@ export function InstructionView({
       });
 
       const readyRes = await markReady(startRes.session_id);
+      if (
+        (startRes.anti_cheat?.enabled ?? true) &&
+        (startRes.anti_cheat?.require_fullscreen ?? true) &&
+        typeof document.documentElement.requestFullscreen === 'function' &&
+        !document.fullscreenElement
+      ) {
+        try {
+          await document.documentElement.requestFullscreen();
+        } catch {
+          // Browsers may reject fullscreen if async gap was long; ExamWorkspace offers 1-tap button
+        }
+      }
       onExamReady(startRes, readyRes);
     } catch (err) {
       if (isSessionRevokedError(err)) {

@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatCountdown } from '../lib/format';
+import { playProctorAlertChime, unlockAudio } from '../lib/sound';
 import {
   panelApi,
+  type MonitorParticipant,
   type MonitorResponse,
   type OverviewResponse,
   type PanelExam,
+  type SessionViolationLog,
 } from './panelApi';
 
 interface MonitorTabProps {
@@ -32,6 +35,36 @@ const STATUS_LABELS: Record<string, { label: string; badge: string }> = {
   selesai: { label: 'Selesai', badge: 'badge badge-ok' },
 };
 
+function violationKindLabel(kind: string): string {
+  switch (kind) {
+    case 'tab_hidden':
+      return 'Pindah Tab / Keluar Aplikasi';
+    case 'fullscreen_exit':
+      return 'Keluar Layar Penuh';
+    case 'window_blur':
+      return 'Keluar Fokus Jendela';
+    default:
+      return kind;
+  }
+}
+
+function formatClock(unixSec: number): string {
+  if (!unixSec) return '—';
+  try {
+    return new Date(unixSec * 1000).toLocaleTimeString('id-ID', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return '—';
+  }
+}
+
+function isJoinedExam(p: MonitorParticipant): boolean {
+  return Boolean(p.session_id) || p.status !== 'belum_mulai' || p.has_active_login;
+}
+
 export function MonitorTab({
   exams,
   overview,
@@ -42,10 +75,40 @@ export function MonitorTab({
   const [monitor, setMonitor] = useState<MonitorResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [soundEnabled, setSoundEnabled] = useState(true);
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('joined');
   const [msg, setMsg] = useState('');
+  const [liveAlert, setLiveAlert] = useState('');
   const [busyAction, setBusyAction] = useState<string>('');
+
+  // Violation Log Modal state
+  const [logTarget, setLogTarget] = useState<MonitorParticipant | null>(null);
+  const [logRows, setLogRows] = useState<SessionViolationLog[]>([]);
+  const [logLoading, setLogLoading] = useState(false);
+  const [logError, setLogError] = useState('');
+
+  // Track previous violation counts per exam to ring proktor chime only on NEW violations
+  const prevViolationsRef = useRef<Map<number, number>>(new Map());
+  const baselineReadyRef = useRef<boolean>(false);
+  const soundEnabledRef = useRef<boolean>(soundEnabled);
+  soundEnabledRef.current = soundEnabled;
+
+  // Unlock Web Audio on first user interaction in panel so proktor chime works seamlessly
+  useEffect(() => {
+    const onFirstClick = () => {
+      unlockAudio();
+    };
+    window.addEventListener('pointerdown', onFirstClick, { once: true });
+    return () => window.removeEventListener('pointerdown', onFirstClick);
+  }, []);
+
+  // Reset violation baseline whenever selected exam changes
+  useEffect(() => {
+    prevViolationsRef.current = new Map();
+    baselineReadyRef.current = false;
+    setLiveAlert('');
+  }, [selectedExamId]);
 
   const loadMonitor = useCallback(async () => {
     if (!selectedExamId) {
@@ -55,6 +118,33 @@ export function MonitorTab({
     setLoading(true);
     try {
       const res = await panelApi.getExamMonitor(selectedExamId);
+      const nextMap = new Map<number, number>();
+      const newlyFlagged: MonitorParticipant[] = [];
+      for (const p of res.participants) {
+        nextMap.set(p.user_id, p.violation_count || 0);
+        if (baselineReadyRef.current) {
+          const prev = prevViolationsRef.current.get(p.user_id) ?? 0;
+          if ((p.violation_count || 0) > prev) {
+            newlyFlagged.push(p);
+          }
+        }
+      }
+      prevViolationsRef.current = nextMap;
+      baselineReadyRef.current = true;
+
+      if (newlyFlagged.length > 0) {
+        if (soundEnabledRef.current) {
+          playProctorAlertChime();
+        }
+        const first = newlyFlagged[0];
+        const lockedNote = first.locked ? ' (SESI TERKUNCI)' : '';
+        const moreNote =
+          newlyFlagged.length > 1 ? ` (+${newlyFlagged.length - 1} santri lainnya)` : '';
+        setLiveAlert(
+          `Peringatan Anti-Curang: ${first.nama} (${first.nis}) keluar dari ujian (${first.violation_count}x)${lockedNote}${moreNote}.`,
+        );
+      }
+
       setMonitor(res);
     } catch {
       // ignore transient poll error
@@ -74,6 +164,15 @@ export function MonitorTab({
     }, 5000);
     return () => window.clearInterval(id);
   }, [autoRefresh, selectedExamId, loadMonitor]);
+
+  const handleToggleSound = () => {
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    if (next) {
+      unlockAudio();
+      playProctorAlertChime();
+    }
+  };
 
   const handleToggleToken = async (active: boolean, newToken = '') => {
     if (!selectedExamId) return;
@@ -97,7 +196,11 @@ export function MonitorTab({
   };
 
   const handleRelease = async (userId: number, nis: string, nama: string) => {
-    if (!window.confirm(`Lepaskan sesi login aktif untuk ${nama} (${nis}) agar bisa masuk di perangkat lain?`)) {
+    if (
+      !window.confirm(
+        `Lepaskan sesi login aktif untuk ${nama} (${nis}) agar bisa masuk di perangkat lain?`,
+      )
+    ) {
       return;
     }
     setBusyAction(`rel-${userId}`);
@@ -113,9 +216,84 @@ export function MonitorTab({
     }
   };
 
-  const filtered = (monitor?.participants || []).filter((p) => {
+  const handleUnlock = async (sessionId: number, nis: string, nama: string) => {
+    if (
+      !window.confirm(
+        `Buka kunci ujian untuk ${nama} (${nis})? Santri akan otomatis bisa melanjutkan mengerjakan (riwayat pelanggaran tetap tersimpan).`,
+      )
+    ) {
+      return;
+    }
+    setBusyAction(`unlock-${sessionId}`);
+    setMsg('');
+    try {
+      await panelApi.unlockSession(sessionId);
+      setMsg(`Kunci ujian ${nama} (${nis}) berhasil dibuka. Santri bisa langsung melanjutkan.`);
+      if (logTarget?.session_id === sessionId) {
+        setLogTarget((prev) =>
+          prev ? { ...prev, locked: false, active_strikes: 0, locked_reason: '' } : null,
+        );
+      }
+      await Promise.all([loadMonitor(), onRefreshAll()]);
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Gagal membuka kunci sesi');
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const openViolationLog = async (p: MonitorParticipant) => {
+    if (!p.session_id) return;
+    setLogTarget(p);
+    setLogRows([]);
+    setLogError('');
+    setLogLoading(true);
+    try {
+      const res = await panelApi.listSessionViolations(p.session_id);
+      setLogRows(res.violations || []);
+    } catch (err) {
+      setLogError(err instanceof Error ? err.message : 'Gagal memuat riwayat pelanggaran');
+    } finally {
+      setLogLoading(false);
+    }
+  };
+
+  const allParticipants = monitor?.participants || [];
+  const examCounts = allParticipants.reduce(
+    (acc, p) => {
+      if (isJoinedExam(p)) acc.joined += 1;
+      if (p.status === 'berjalan') acc.running += 1;
+      if (p.status === 'menunggu_siap') acc.waiting += 1;
+      if (p.status === 'menunggu_koreksi') acc.grading += 1;
+      if (p.status === 'selesai') acc.finished += 1;
+      if (p.locked) acc.locked += 1;
+      if ((p.violation_count || 0) > 0) acc.withViolations += 1;
+      return acc;
+    },
+    {
+      joined: 0,
+      running: 0,
+      waiting: 0,
+      grading: 0,
+      finished: 0,
+      locked: 0,
+      withViolations: 0,
+    },
+  );
+
+  const filtered = allParticipants.filter((p) => {
+    if (statusFilter === 'joined' && !isJoinedExam(p)) return false;
     if (statusFilter === 'online' && !p.online) return false;
-    if (statusFilter !== 'all' && statusFilter !== 'online' && p.status !== statusFilter) {
+    if (statusFilter === 'locked' && !p.locked) return false;
+    if (statusFilter === 'violations' && (p.violation_count || 0) === 0) return false;
+    if (
+      statusFilter !== 'all' &&
+      statusFilter !== 'joined' &&
+      statusFilter !== 'online' &&
+      statusFilter !== 'locked' &&
+      statusFilter !== 'violations' &&
+      p.status !== statusFilter
+    ) {
       return false;
     }
     if (search.trim()) {
@@ -135,11 +313,28 @@ export function MonitorTab({
         <div>
           <h1>Ruang Proktor &amp; Monitoring Live</h1>
           <p className="panel-section-sub">
-            Kontrol pintu token ujian, pantau progres santri secara langsung, dan lepas sesi bila ganti perangkat.
+            Kontrol pintu token ujian, pantau santri yang ikut ujian secara langsung, buka kunci
+            anti-curang, dan lepas sesi bila ganti perangkat.
           </p>
         </div>
         <div className="toolbar-row">
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.86rem', fontWeight: 600 }}>
+          <button
+            type="button"
+            className={`btn btn-sm ${soundEnabled ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={handleToggleSound}
+            title="Bunyikan lonceng lembut di laptop pengawas bila ada santri keluar dari ujian"
+          >
+            {soundEnabled ? '🔔 Bunyi Pengawas: NYALA' : '🔕 Bunyi Pengawas: MATI'}
+          </button>
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              fontSize: '0.86rem',
+              fontWeight: 600,
+            }}
+          >
             <input
               type="checkbox"
               checked={autoRefresh}
@@ -157,36 +352,82 @@ export function MonitorTab({
         </div>
       </div>
 
-      {stats && (
+      {monitor ? (
         <div className="kpi-grid">
           <div className="kpi-card">
-            <span className="kpi-label">Total Santri</span>
-            <span className="kpi-val">{stats.students}</span>
+            <span className="kpi-label">Ikut Ujian Ini</span>
+            <span className="kpi-val">
+              {examCounts.joined}
+              <span style={{ fontSize: '0.85rem', fontWeight: 500, color: 'var(--ink-muted)' }}>
+                {' '}
+                / {allParticipants.length}
+              </span>
+            </span>
           </div>
           <div className="kpi-card">
             <span className="kpi-label">Sedang Mengerjakan</span>
-            <span className="kpi-val accent">{stats.running_sessions}</span>
+            <span className="kpi-val accent">{examCounts.running}</span>
           </div>
-          <div className="kpi-card">
-            <span className="kpi-label">Unduh Paket</span>
-            <span className="kpi-val warn">{stats.waiting_sessions}</span>
-          </div>
+          <button
+            type="button"
+            className="kpi-card is-clickable"
+            onClick={() => setStatusFilter(examCounts.locked > 0 ? 'locked' : 'violations')}
+            title="Klik untuk memfilter santri yang terkunci atau memiliki pelanggaran"
+          >
+            <span className="kpi-label">Terkunci / Pelanggaran</span>
+            <span
+              className={`kpi-val ${examCounts.locked > 0 ? 'danger' : examCounts.withViolations > 0 ? 'warn' : ''}`}
+            >
+              {examCounts.locked}
+              <span style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--ink-muted)' }}>
+                {' '}
+                / {examCounts.withViolations}
+              </span>
+            </span>
+          </button>
           <div className="kpi-card">
             <span className="kpi-label">Tunggu Koreksi Esai</span>
-            <span className="kpi-val warn">{stats.needs_grading_sessions}</span>
+            <span className="kpi-val warn">{examCounts.grading}</span>
           </div>
           <div className="kpi-card">
             <span className="kpi-label">Selesai</span>
-            <span className="kpi-val ok">{stats.finished_sessions}</span>
+            <span className="kpi-val ok">{examCounts.finished}</span>
           </div>
         </div>
+      ) : (
+        stats && (
+          <div className="kpi-grid">
+            <div className="kpi-card">
+              <span className="kpi-label">Total Santri</span>
+              <span className="kpi-val">{stats.students}</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">Sedang Mengerjakan</span>
+              <span className="kpi-val accent">{stats.running_sessions}</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">Unduh Paket</span>
+              <span className="kpi-val warn">{stats.waiting_sessions}</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">Tunggu Koreksi Esai</span>
+              <span className="kpi-val warn">{stats.needs_grading_sessions}</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">Selesai</span>
+              <span className="kpi-val ok">{stats.finished_sessions}</span>
+            </div>
+          </div>
+        )
       )}
 
       {exams.length === 0 ? (
         <div className="panel-card">
           <div className="alert alert-info">
             <span className="alert-title">Belum Ada Ujian</span>
-            <span>Silakan buka tab <strong>Ujian &amp; Bank Soal</strong> untuk membuat ujian pertama.</span>
+            <span>
+              Silakan buka tab <strong>Ujian &amp; Bank Soal</strong> untuk membuat ujian pertama.
+            </span>
           </div>
         </div>
       ) : (
@@ -214,12 +455,22 @@ export function MonitorTab({
           {monitor && (
             <div className="token-banner">
               <div>
-                <div style={{ fontSize: '0.78rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--ink-secondary)', marginBottom: 4 }}>
+                <div
+                  style={{
+                    fontSize: '0.78rem',
+                    fontWeight: 700,
+                    textTransform: 'uppercase',
+                    color: 'var(--ink-secondary)',
+                    marginBottom: 4,
+                  }}
+                >
                   Token Ujian Aktif
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
                   <span className="token-code-big">{monitor.exam.token}</span>
-                  <span className={`badge ${monitor.exam.token_active ? 'badge-ok' : 'badge-warn'}`}>
+                  <span
+                    className={`badge ${monitor.exam.token_active ? 'badge-ok' : 'badge-warn'}`}
+                  >
                     {monitor.exam.token_active ? 'Pintu Terbuka' : 'Pintu Tertutup'}
                   </span>
                 </div>
@@ -246,6 +497,29 @@ export function MonitorTab({
             </div>
           )}
 
+          {liveAlert && (
+            <div
+              className="alert alert-danger"
+              role="alert"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span>{liveAlert}</span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setLiveAlert('')}
+              >
+                Tutup Notifikasi
+              </button>
+            </div>
+          )}
+
           {msg && (
             <div className="alert alert-info" role="status">
               <span>{msg}</span>
@@ -267,15 +541,20 @@ export function MonitorTab({
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
             >
-              <option value="all">Semua Status ({monitor?.participants.length ?? 0})</option>
+              <option value="joined">Peserta Ujian Ini ({examCounts.joined})</option>
+              <option value="locked">Terkunci — Butuh Buka Kunci ({examCounts.locked})</option>
+              <option value="violations">Ada Pelanggaran ({examCounts.withViolations})</option>
               <option value="online">Sedang Online</option>
-              <option value="berjalan">Sedang Mengerjakan</option>
-              <option value="menunggu_siap">Unduh Paket</option>
-              <option value="menunggu_koreksi">Menunggu Koreksi</option>
-              <option value="selesai">Selesai</option>
+              <option value="berjalan">Sedang Mengerjakan ({examCounts.running})</option>
+              <option value="menunggu_siap">Unduh Paket ({examCounts.waiting})</option>
+              <option value="menunggu_koreksi">Menunggu Koreksi ({examCounts.grading})</option>
+              <option value="selesai">Selesai ({examCounts.finished})</option>
               <option value="belum_mulai">Belum Mulai</option>
+              <option value="all">Semua Santri Terdaftar ({allParticipants.length})</option>
             </select>
-            {loading && <span style={{ fontSize: '0.82rem', color: 'var(--ink-muted)' }}>Memperbarui...</span>}
+            {loading && (
+              <span style={{ fontSize: '0.82rem', color: 'var(--ink-muted)' }}>Memperbarui...</span>
+            )}
           </div>
 
           <div className="table-scroll">
@@ -288,6 +567,7 @@ export function MonitorTab({
                   <th>Progres</th>
                   <th>Sisa Waktu</th>
                   <th>Koneksi</th>
+                  <th>Pelanggaran</th>
                   <th>Skor</th>
                   <th>Aksi Proktor</th>
                 </tr>
@@ -295,15 +575,23 @@ export function MonitorTab({
               <tbody>
                 {filtered.length === 0 ? (
                   <tr>
-                    <td colSpan={8} style={{ textAlign: 'center', color: 'var(--ink-muted)', padding: 24 }}>
-                      Tidak ada peserta yang cocok dengan filter.
+                    <td
+                      colSpan={9}
+                      style={{ textAlign: 'center', color: 'var(--ink-muted)', padding: 24 }}
+                    >
+                      {statusFilter === 'joined' && !search.trim()
+                        ? 'Belum ada santri yang masuk ke ujian ini. Buka pintu token agar santri bisa login.'
+                        : 'Tidak ada peserta yang cocok dengan filter.'}
                     </td>
                   </tr>
                 ) : (
                   filtered.map((p) => {
                     const st = STATUS_LABELS[p.status] ?? { label: p.status, badge: 'badge' };
                     return (
-                      <tr key={p.user_id}>
+                      <tr
+                        key={p.user_id}
+                        style={p.locked ? { background: 'var(--danger-soft)' } : undefined}
+                      >
                         <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{p.nis}</td>
                         <td style={{ fontWeight: 600 }}>{p.nama}</td>
                         <td>
@@ -312,7 +600,12 @@ export function MonitorTab({
                         <td style={{ fontVariantNumeric: 'tabular-nums' }}>
                           {p.answered_count} / {p.total_questions}
                         </td>
-                        <td style={{ fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums' }}>
+                        <td
+                          style={{
+                            fontFamily: 'var(--font-mono)',
+                            fontVariantNumeric: 'tabular-nums',
+                          }}
+                        >
                           {p.status === 'berjalan' ? formatCountdown(p.remaining_seconds) : '—'}
                         </td>
                         <td>
@@ -321,7 +614,36 @@ export function MonitorTab({
                           ) : p.has_active_login ? (
                             <span className="badge">Terdaftar</span>
                           ) : (
-                            <span style={{ color: 'var(--ink-muted)', fontSize: '0.82rem' }}>Offline</span>
+                            <span style={{ color: 'var(--ink-muted)', fontSize: '0.82rem' }}>
+                              Offline
+                            </span>
+                          )}
+                        </td>
+                        <td>
+                          {p.locked && p.session_id ? (
+                            <button
+                              type="button"
+                              className="badge badge-danger"
+                              onClick={() => void openViolationLog(p)}
+                              title="Klik untuk melihat log pelanggaran detail"
+                            >
+                              Terkunci ({p.violation_count}x)
+                            </button>
+                          ) : p.violation_count > 0 && p.session_id ? (
+                            <button
+                              type="button"
+                              className="badge badge-warn"
+                              onClick={() => void openViolationLog(p)}
+                              title="Klik untuk melihat log pelanggaran detail"
+                            >
+                              {p.violation_count}x keluar
+                            </button>
+                          ) : p.session_id ? (
+                            <span style={{ color: 'var(--ok)', fontSize: '0.82rem', fontWeight: 600 }}>
+                              Aman
+                            </span>
+                          ) : (
+                            <span style={{ color: 'var(--ink-muted)', fontSize: '0.82rem' }}>—</span>
                           )}
                         </td>
                         <td style={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
@@ -332,18 +654,35 @@ export function MonitorTab({
                             : '—'}
                         </td>
                         <td>
-                          {p.has_active_login ? (
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-sm"
-                              disabled={busyAction === `rel-${p.user_id}`}
-                              onClick={() => void handleRelease(p.user_id, p.nis, p.nama)}
-                            >
-                              {busyAction === `rel-${p.user_id}` ? 'Melepas...' : 'Release Sesi'}
-                            </button>
-                          ) : (
-                            <span style={{ color: 'var(--ink-muted)', fontSize: '0.8rem' }}>—</span>
-                          )}
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            {p.locked && p.session_id && (
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                disabled={busyAction === `unlock-${p.session_id}`}
+                                onClick={() => void handleUnlock(p.session_id!, p.nis, p.nama)}
+                              >
+                                {busyAction === `unlock-${p.session_id}`
+                                  ? 'Membuka...'
+                                  : 'Buka Kunci'}
+                              </button>
+                            )}
+                            {p.has_active_login && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                disabled={busyAction === `rel-${p.user_id}`}
+                                onClick={() => void handleRelease(p.user_id, p.nis, p.nama)}
+                              >
+                                {busyAction === `rel-${p.user_id}` ? 'Melepas...' : 'Release Sesi'}
+                              </button>
+                            )}
+                            {!p.locked && !p.has_active_login && (
+                              <span style={{ color: 'var(--ink-muted)', fontSize: '0.8rem' }}>
+                                —
+                              </span>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -351,6 +690,117 @@ export function MonitorTab({
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {logTarget && (
+        <div
+          className="overlay-backdrop is-centered"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Riwayat Pelanggaran Anti-Curang"
+          onClick={() => setLogTarget(null)}
+        >
+          <div
+            className="modal-card"
+            style={{ maxWidth: 560 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="drawer-header">
+              <div>
+                <h3>Log Pelanggaran Anti-Curang</h3>
+                <div style={{ fontSize: '0.86rem', color: 'var(--ink-secondary)', marginTop: 2 }}>
+                  <strong>{logTarget.nama}</strong> ({logTarget.nis}) — Total{' '}
+                  <strong>{logTarget.violation_count}x</strong> pelanggaran
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setLogTarget(null)}
+              >
+                Tutup
+              </button>
+            </div>
+
+            {logTarget.locked && (
+              <div className="alert alert-danger" style={{ margin: 0 }}>
+                <span className="alert-title">Sesi Sedang Terkunci</span>
+                <span>
+                  Santri tidak dapat mengirim jawaban sampai pengawas menekan tombol{' '}
+                  <strong>Buka Kunci</strong>.
+                </span>
+              </div>
+            )}
+
+            {logLoading ? (
+              <div style={{ padding: 16, textAlign: 'center', color: 'var(--ink-muted)' }}>
+                Memuat catatan pelanggaran...
+              </div>
+            ) : logError ? (
+              <div className="alert alert-danger">{logError}</div>
+            ) : logRows.length === 0 ? (
+              <div style={{ padding: 16, textAlign: 'center', color: 'var(--ink-muted)' }}>
+                Tidak ada detail pelanggaran yang tercatat.
+              </div>
+            ) : (
+              <div className="table-scroll" style={{ maxHeight: 300 }}>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Waktu</th>
+                      <th>Jenis Pelanggaran</th>
+                      <th>Durasi</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {logRows.map((row) => (
+                      <tr key={row.id}>
+                        <td style={{ fontFamily: 'var(--font-mono)', whiteSpace: 'nowrap' }}>
+                          {formatClock(row.created_at)}
+                        </td>
+                        <td>
+                          <div style={{ fontWeight: 600 }}>{violationKindLabel(row.kind)}</div>
+                          {row.detail && (
+                            <div style={{ fontSize: '0.8rem', color: 'var(--ink-muted)' }}>
+                              {row.detail}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
+                          {row.duration_sec > 0 ? `${row.duration_sec} dtk` : '< 1 dtk'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div className="modal-actions">
+              {logTarget.locked && logTarget.session_id && (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={busyAction === `unlock-${logTarget.session_id}`}
+                  onClick={() =>
+                    void handleUnlock(logTarget.session_id!, logTarget.nis, logTarget.nama)
+                  }
+                >
+                  {busyAction === `unlock-${logTarget.session_id}`
+                    ? 'Membuka Kunci...'
+                    : 'Buka Kunci Ujian'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setLogTarget(null)}
+              >
+                Tutup
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -157,8 +157,10 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("PUT /api/sessions/{id}/answers", s.instrument("save_answer", s.requireStudent(http.HandlerFunc(s.handleSaveAnswers))))
 	s.mux.Handle("POST /api/sessions/{id}/ready", s.instrument("ready", s.requireStudent(http.HandlerFunc(s.handleReady))))
 	s.mux.Handle("POST /api/sessions/{id}/heartbeat", s.instrument("heartbeat", s.requireStudent(http.HandlerFunc(s.handleHeartbeat))))
+	s.mux.Handle("POST /api/sessions/{id}/violation", s.instrument("violation", s.requireStudent(http.HandlerFunc(s.handleRecordViolation))))
 	s.mux.Handle("POST /api/sessions/{id}/submit", s.instrument("submit", s.requireStudent(http.HandlerFunc(s.handleSubmitExam))))
 	s.mux.Handle("POST /api/proktor/users/{id}/release", s.instrument("proktor_release", s.requireAdminCIDR(s.requireProktor(http.HandlerFunc(s.handleProktorRelease)))))
+	s.mux.Handle("POST /api/proktor/sessions/{id}/unlock", s.instrument("proktor_unlock", s.requireAdminCIDR(s.requireProktor(http.HandlerFunc(s.handleProktorUnlockSession)))))
 	s.mux.Handle("POST /api/proktor/exams/{id}/token", s.instrument("proktor_exam_token", s.requireAdminCIDR(s.requireProktor(http.HandlerFunc(s.handleProktorExamToken)))))
 	s.mux.Handle("POST /api/admin/backup", s.instrument("admin_backup", s.requireAdminCIDR(s.requireAdmin(http.HandlerFunc(s.handleAdminBackup)))))
 	s.mux.Handle("GET /api/admin/backups", s.instrument("admin_backups", s.requireAdminCIDR(s.requireAdmin(http.HandlerFunc(s.handleAdminListBackups)))))
@@ -477,6 +479,8 @@ func (s *Server) writeExamError(w http.ResponseWriter, err error, op string, att
 		writeErrorCode(w, http.StatusBadRequest, "answer_too_long", "panjang jawaban melebihi batas maksimum")
 	case errors.Is(err, exam.ErrInvalidSeq):
 		writeErrorCode(w, http.StatusBadRequest, "invalid_seq", "seq jawaban wajib berupa bilangan bulat >= 1")
+	case errors.Is(err, exam.ErrSessionLocked):
+		writeErrorCode(w, http.StatusLocked, "session_locked", "layar ujian terkunci karena pelanggaran; panggil pengawas untuk membuka kunci")
 	default:
 		s.logger.Error(op+" failed", append(attrs, "err", err)...)
 		writeError(w, http.StatusInternalServerError, "internal server error")
@@ -560,6 +564,50 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+type recordViolationRequest struct {
+	Kind        string `json:"kind"`
+	DurationSec int    `json:"duration_sec"`
+	Detail      string `json:"detail"`
+}
+
+func (s *Server) handleRecordViolation(w http.ResponseWriter, r *http.Request) {
+	user := userFromContext(r.Context())
+	sessionID, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	var req recordViolationRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	res, err := s.examSvc.RecordViolation(r.Context(), sessionID, user.ID, req.Kind, req.DurationSec, req.Detail)
+	if err != nil {
+		s.writeExamError(w, err, "record violation", "session_id", sessionID, "user_id", user.ID)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleProktorUnlockSession(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	if err := s.store.UnlockSession(r.Context(), sessionID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "sesi ujian tidak ditemukan")
+			return
+		}
+		s.logger.Error("proktor unlock session failed", "session_id", sessionID, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"unlocked": true, "session_id": sessionID})
 }
 
 type submitExamRequest struct {

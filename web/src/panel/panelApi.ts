@@ -1,5 +1,5 @@
 import { ApiError } from '../lib/api';
-import type { MeResponse, UserSummary } from '../types';
+import type { AntiCheatConfig, MeResponse, UserSummary } from '../types';
 
 const CSRF_HEADER = { 'X-CAT-Client': 'cat-panel-web' };
 
@@ -81,6 +81,7 @@ export interface PanelExam {
   token: string;
   token_active: boolean;
   aturan: string;
+  anti_cheat?: AntiCheatConfig;
   question_count: number;
   essay_count: number;
   waiting_sessions: number;
@@ -115,6 +116,22 @@ export interface MonitorParticipant {
   online: boolean;
   device_id?: string;
   last_seen?: number;
+  violation_count: number;
+  active_strikes: number;
+  locked: boolean;
+  locked_reason?: string;
+  last_violation_at?: number;
+}
+
+export interface SessionViolationLog {
+  id: number;
+  session_id: number;
+  user_id: number;
+  exam_id: number;
+  kind: string;
+  duration_sec: number;
+  detail: string;
+  created_at: number;
 }
 
 export interface MonitorResponse {
@@ -229,6 +246,7 @@ export const panelApi = {
     token?: string;
     token_active: boolean;
     aturan: string;
+    anti_cheat?: AntiCheatConfig;
   }) => panelFetch<PanelExam>('/api/panel/exams', { method: 'POST', body: payload }),
   updateExam: (
     examId: number,
@@ -240,6 +258,7 @@ export const panelApi = {
       token?: string;
       token_active: boolean;
       aturan: string;
+      anti_cheat?: AntiCheatConfig;
     },
   ) => panelFetch<PanelExam>(`/api/panel/exams/${examId}`, { method: 'PUT', body: payload }),
   deleteExam: (examId: number, force = false) =>
@@ -257,6 +276,15 @@ export const panelApi = {
     panelFetch<{ released: boolean; sessions_removed: number }>(
       `/api/proktor/users/${userId}/release`,
       { method: 'POST' },
+    ),
+  unlockSession: (sessionId: number) =>
+    panelFetch<{ unlocked: boolean; session_id: number }>(
+      `/api/proktor/sessions/${sessionId}/unlock`,
+      { method: 'POST' },
+    ),
+  listSessionViolations: (sessionId: number) =>
+    panelFetch<{ violations: SessionViolationLog[] }>(
+      `/api/panel/sessions/${sessionId}/violations`,
     ),
 
   listQuestions: (examId: number) =>

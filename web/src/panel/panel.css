@@ -206,6 +206,18 @@
 .kpi-val.warn {
   color: var(--warn);
 }
+.kpi-val.danger {
+  color: var(--danger);
+}
+.kpi-card.is-clickable {
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms, background-color 140ms;
+}
+.kpi-card.is-clickable:hover {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
 
 .panel-card {
   background: var(--bg-sheet);

@@ -239,25 +239,26 @@ func (s *Store) DeleteUser(ctx context.Context, userID int64) error {
 // --- Exams (Panel CRUD) ---
 
 type PanelExamSummary struct {
-	ID                   int64  `json:"id"`
-	Judul                string `json:"judul"`
-	DurasiMenit          int    `json:"durasi_menit"`
-	Mulai                int64  `json:"mulai"`
-	Selesai              int64  `json:"selesai"`
-	Token                string `json:"token"`
-	TokenActive          bool   `json:"token_active"`
-	Aturan               string `json:"aturan"`
-	QuestionCount        int64  `json:"question_count"`
-	EssayCount           int64  `json:"essay_count"`
-	WaitingSessions      int64  `json:"waiting_sessions"`
-	RunningSessions      int64  `json:"running_sessions"`
-	FinishedSessions     int64  `json:"finished_sessions"`
-	NeedsGradingSessions int64  `json:"needs_grading_sessions"`
+	ID                   int64           `json:"id"`
+	Judul                string          `json:"judul"`
+	DurasiMenit          int             `json:"durasi_menit"`
+	Mulai                int64           `json:"mulai"`
+	Selesai              int64           `json:"selesai"`
+	Token                string          `json:"token"`
+	TokenActive          bool            `json:"token_active"`
+	Aturan               string          `json:"aturan"`
+	AntiCheat            AntiCheatConfig `json:"anti_cheat"`
+	QuestionCount        int64           `json:"question_count"`
+	EssayCount           int64           `json:"essay_count"`
+	WaitingSessions      int64           `json:"waiting_sessions"`
+	RunningSessions      int64           `json:"running_sessions"`
+	FinishedSessions     int64           `json:"finished_sessions"`
+	NeedsGradingSessions int64           `json:"needs_grading_sessions"`
 }
 
 func (s *Store) ListPanelExams(ctx context.Context) ([]PanelExamSummary, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT e.id, e.judul, e.durasi_menit, e.mulai, e.selesai, e.token, e.token_active, e.aturan,
+		SELECT e.id, e.judul, e.durasi_menit, e.mulai, e.selesai, e.token, e.token_active, e.aturan, e.settings_json,
 		       (SELECT COUNT(*) FROM questions q WHERE q.exam_id = e.id) AS q_cnt,
 		       (SELECT COUNT(*) FROM questions q WHERE q.exam_id = e.id AND q.tipe = 'esai') AS e_cnt,
 		       (SELECT COUNT(*) FROM exam_sessions s WHERE s.exam_id = e.id AND s.status = 'menunggu_siap') AS w_cnt,
@@ -276,15 +277,17 @@ func (s *Store) ListPanelExams(ctx context.Context) ([]PanelExamSummary, error) 
 	for rows.Next() {
 		var item PanelExamSummary
 		var tokActive int
+		var settingsJSON string
 		if err := rows.Scan(
 			&item.ID, &item.Judul, &item.DurasiMenit, &item.Mulai, &item.Selesai,
-			&item.Token, &tokActive, &item.Aturan,
+			&item.Token, &tokActive, &item.Aturan, &settingsJSON,
 			&item.QuestionCount, &item.EssayCount,
 			&item.WaitingSessions, &item.RunningSessions, &item.FinishedSessions, &item.NeedsGradingSessions,
 		); err != nil {
 			return nil, err
 		}
 		item.TokenActive = tokActive != 0
+		item.AntiCheat = ParseAntiCheatConfig(settingsJSON)
 		out = append(out, item)
 	}
 	return out, rows.Err()
@@ -332,8 +335,8 @@ func (s *Store) UpdateExam(ctx context.Context, ex Exam) (*Exam, error) {
 		tokInt = 1
 	}
 	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
-		var curToken string
-		qErr := tx.QueryRow(`SELECT token FROM exams WHERE id = ?`, ex.ID).Scan(&curToken)
+		var curToken, curSettings string
+		qErr := tx.QueryRow(`SELECT token, settings_json FROM exams WHERE id = ?`, ex.ID).Scan(&curToken, &curSettings)
 		if errors.Is(qErr, sql.ErrNoRows) {
 			return OpError{Err: ErrNotFound}
 		}
@@ -343,9 +346,12 @@ func (s *Store) UpdateExam(ctx context.Context, ex Exam) (*Exam, error) {
 		if ex.Token == "" {
 			ex.Token = curToken
 		}
+		if strings.TrimSpace(ex.SettingsJSON) == "" {
+			ex.SettingsJSON = curSettings
+		}
 		_, err := tx.Exec(
-			`UPDATE exams SET judul = ?, durasi_menit = ?, mulai = ?, selesai = ?, token = ?, token_active = ?, aturan = ? WHERE id = ?`,
-			ex.Judul, ex.DurasiMenit, ex.Mulai, ex.Selesai, ex.Token, tokInt, ex.Aturan, ex.ID,
+			`UPDATE exams SET judul = ?, durasi_menit = ?, mulai = ?, selesai = ?, token = ?, token_active = ?, aturan = ?, settings_json = ? WHERE id = ?`,
+			ex.Judul, ex.DurasiMenit, ex.Mulai, ex.Selesai, ex.Token, tokInt, ex.Aturan, ex.SettingsJSON, ex.ID,
 		)
 		return err
 	})
@@ -477,6 +483,11 @@ type MonitorRow struct {
 	Online           bool     `json:"online"`
 	DeviceID         string   `json:"device_id,omitempty"`
 	LastSeen         int64    `json:"last_seen,omitempty"`
+	ViolationCount   int      `json:"violation_count"`
+	ActiveStrikes    int      `json:"active_strikes"`
+	Locked           bool     `json:"locked"`
+	LockedReason     string   `json:"locked_reason,omitempty"`
+	LastViolationAt  int64    `json:"last_violation_at,omitempty"`
 }
 
 func (s *Store) ListExamMonitor(ctx context.Context, examID, activeWindowSec, nowUnix int64) ([]MonitorRow, error) {
@@ -488,18 +499,21 @@ func (s *Store) ListExamMonitor(ctx context.Context, examID, activeWindowSec, no
 	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT u.id, u.nis, u.nama,
 		       es.id, es.status, es.deadline_at, es.skor,
+		       COALESCE(es.violation_count, 0), COALESCE(es.locked_reason, ''),
 		       COALESCE((SELECT COUNT(*) FROM answers a WHERE a.session_id = es.id AND TRIM(a.jawaban) != ''), 0) AS ans_cnt,
+		       COALESCE((SELECT COUNT(*) FROM session_violations v WHERE v.session_id = es.id), 0) AS vio_cnt,
+		       COALESCE((SELECT MAX(v.created_at) FROM session_violations v WHERE v.session_id = es.id), 0) AS last_vio_at,
 		       au.token_hash, au.device_id, au.last_seen
 		FROM users u
 		LEFT JOIN exam_sessions es ON es.user_id = u.id AND es.exam_id = ?
 		LEFT JOIN auth_sessions au ON au.token_hash = (
 			SELECT a2.token_hash FROM auth_sessions a2
-			WHERE a2.user_id = u.id AND a2.revoked_reason = ''
+			WHERE a2.user_id = u.id AND a2.exam_id = ? AND a2.revoked_reason = ''
 			ORDER BY a2.last_seen DESC LIMIT 1
 		)
 		WHERE u.role = 'murid'
-		ORDER BY u.nis ASC
-	`, examID)
+		ORDER BY CASE WHEN COALESCE(es.locked_reason, '') != '' THEN 0 WHEN es.id IS NOT NULL OR au.token_hash IS NOT NULL THEN 1 ELSE 2 END ASC, u.nis ASC
+	`, examID, examID)
 	if err != nil {
 		return nil, err
 	}
@@ -520,11 +534,13 @@ func (s *Store) ListExamMonitor(ctx context.Context, examID, activeWindowSec, no
 		if err := rows.Scan(
 			&r.UserID, &r.NIS, &r.Nama,
 			&sessID, &status, &deadline, &skor,
-			&r.AnsweredCount,
+			&r.ActiveStrikes, &r.LockedReason,
+			&r.AnsweredCount, &r.ViolationCount, &r.LastViolationAt,
 			&tokenHash, &deviceID, &dbLastSeen,
 		); err != nil {
 			return nil, err
 		}
+		r.Locked = r.LockedReason != ""
 		r.TotalQuestions = totalQ
 		if sessID.Valid {
 			v := sessID.Int64
@@ -556,6 +572,141 @@ func (s *Store) ListExamMonitor(ctx context.Context, examID, activeWindowSec, no
 			r.Online = eff > 0 && (nowUnix-eff) <= activeWindowSec
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// --- Anti-Cheat Violations & Session Unlock ---
+
+type ViolationRecordResult struct {
+	ViolationCount  int    `json:"violation_count"`  // active strikes since last unlock
+	TotalViolations int    `json:"total_violations"` // total audit records for this session
+	MaxViolations   int    `json:"max_violations"`
+	Locked          bool   `json:"locked"`
+	LockedReason    string `json:"locked_reason,omitempty"`
+}
+
+func (s *Store) RecordViolation(ctx context.Context, sessionID, userID int64, kind string, durationSec int, detail string, nowUnix int64) (*ViolationRecordResult, error) {
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		kind = "tab_hidden"
+	}
+	if len(kind) > 40 {
+		kind = kind[:40]
+	}
+	if durationSec < 0 {
+		durationSec = 0
+	}
+	if len(detail) > 200 {
+		detail = detail[:200]
+	}
+
+	var out ViolationRecordResult
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		var ownerID, examID int64
+		var status, lockedReason, settingsJSON string
+		var strikes int
+		qErr := tx.QueryRow(`
+			SELECT es.user_id, es.exam_id, es.status, es.violation_count, es.locked_reason, e.settings_json
+			FROM exam_sessions es
+			JOIN exams e ON e.id = es.exam_id
+			WHERE es.id = ?
+		`, sessionID).Scan(&ownerID, &examID, &status, &strikes, &lockedReason, &settingsJSON)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return OpError{Err: ErrNotFound}
+		}
+		if qErr != nil {
+			return qErr
+		}
+		if ownerID != userID {
+			return OpError{Err: ErrForbidden}
+		}
+		if status != StatusBerjalan {
+			out = ViolationRecordResult{
+				ViolationCount: strikes,
+				Locked:         lockedReason != "",
+				LockedReason:   lockedReason,
+			}
+			return nil
+		}
+
+		cfg := ParseAntiCheatConfig(settingsJSON)
+		out.MaxViolations = cfg.MaxViolations
+		if !cfg.Enabled {
+			out.ViolationCount = strikes
+			out.Locked = lockedReason != ""
+			out.LockedReason = lockedReason
+			return nil
+		}
+
+		if _, execErr := tx.Exec(
+			`INSERT INTO session_violations (session_id, user_id, exam_id, kind, duration_sec, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			sessionID, userID, examID, kind, durationSec, detail, nowUnix,
+		); execErr != nil {
+			return execErr
+		}
+
+		strikes++
+		if cfg.MaxViolations > 0 && strikes >= cfg.MaxViolations && lockedReason == "" {
+			lockedReason = fmt.Sprintf("Terkunci otomatis setelah %d pelanggaran keluar layar", strikes)
+		}
+
+		if _, updErr := tx.Exec(
+			`UPDATE exam_sessions SET violation_count = ?, locked_reason = ? WHERE id = ?`,
+			strikes, lockedReason, sessionID,
+		); updErr != nil {
+			return updErr
+		}
+
+		var total int
+		_ = tx.QueryRow(`SELECT COUNT(*) FROM session_violations WHERE session_id = ?`, sessionID).Scan(&total)
+		out.ViolationCount = strikes
+		out.TotalViolations = total
+		out.Locked = lockedReason != ""
+		out.LockedReason = lockedReason
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UnlockSession clears the anti-cheat lock and resets active strikes to 0 while keeping permanent audit rows.
+func (s *Store) UnlockSession(ctx context.Context, sessionID int64) error {
+	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE exam_sessions SET locked_reason = '', violation_count = 0 WHERE id = ?`, sessionID)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return OpError{Err: ErrNotFound}
+		}
+		return nil
+	})
+}
+
+func (s *Store) ListSessionViolations(ctx context.Context, sessionID int64) ([]SessionViolation, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT id, session_id, user_id, exam_id, kind, duration_sec, detail, created_at
+		FROM session_violations
+		WHERE session_id = ?
+		ORDER BY created_at DESC, id DESC
+		LIMIT 100
+	`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]SessionViolation, 0)
+	for rows.Next() {
+		var v SessionViolation
+		if err := rows.Scan(&v.ID, &v.SessionID, &v.UserID, &v.ExamID, &v.Kind, &v.DurationSec, &v.Detail, &v.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
 	}
 	return out, rows.Err()
 }

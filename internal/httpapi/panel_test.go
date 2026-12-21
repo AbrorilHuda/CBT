@@ -461,3 +461,91 @@ func TestAdminBackupDownloadAndLiveRestore(t *testing.T) {
 		t.Fatalf("expected 200 on valid .db upload restore, got %d %s", rGood.Code, rGood.Body.String())
 	}
 }
+
+func TestAntiCheatViolationsLockAndProktorUnlock(t *testing.T) {
+	env := setupTestEnv(t)
+	adminCookie := env.loginAdmin(t)
+	studentCookie := env.loginStudent(t, "NIS0001", env.token)
+
+	// Configure exam 1 anti-cheat: lock after 2 violations
+	now := time.Now().Unix()
+	updExam := fmt.Sprintf(`{"judul":"Ujian Test","durasi_menit":60,"mulai":%d,"selesai":%d,"token":"%s","token_active":true,"aturan":"","anti_cheat":{"enabled":true,"require_fullscreen":true,"sound_alert":true,"grace_seconds":3,"max_violations":2}}`,
+		now-3600, now+3600, env.token)
+	recUpd := httptest.NewRecorder()
+	reqUpd := httptest.NewRequest(http.MethodPut, "/api/panel/exams/1", strings.NewReader(updExam))
+	reqUpd.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recUpd, reqUpd)
+	if recUpd.Code != http.StatusOK {
+		t.Fatalf("update exam anti-cheat failed: %d %s", recUpd.Code, recUpd.Body.String())
+	}
+
+	// Student starts and readies exam -> receives anti_cheat config
+	recStart := httptest.NewRecorder()
+	reqStart := httptest.NewRequest(http.MethodPost, "/api/exams/1/start", nil)
+	reqStart.AddCookie(studentCookie)
+	env.handler.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusOK || !strings.Contains(recStart.Body.String(), `"max_violations":2`) {
+		t.Fatalf("expected anti_cheat config in /start, got %d %s", recStart.Code, recStart.Body.String())
+	}
+
+	recReady := httptest.NewRecorder()
+	reqReady := httptest.NewRequest(http.MethodPost, "/api/sessions/1/ready", nil)
+	reqReady.AddCookie(studentCookie)
+	env.handler.ServeHTTP(recReady, reqReady)
+	if recReady.Code != http.StatusOK {
+		t.Fatalf("ready failed: %d", recReady.Code)
+	}
+
+	// Violation #1 -> warning only (not locked yet)
+	recV1 := httptest.NewRecorder()
+	reqV1 := httptest.NewRequest(http.MethodPost, "/api/sessions/1/violation", strings.NewReader(`{"kind":"tab_hidden","duration_sec":8,"detail":"keluar tab"}`))
+	reqV1.AddCookie(studentCookie)
+	env.handler.ServeHTTP(recV1, reqV1)
+	if recV1.Code != http.StatusOK || !strings.Contains(recV1.Body.String(), `"locked":false`) {
+		t.Fatalf("violation 1 should not lock yet: %d %s", recV1.Code, recV1.Body.String())
+	}
+
+	// Violation #2 -> triggers automatic lock
+	recV2 := httptest.NewRecorder()
+	reqV2 := httptest.NewRequest(http.MethodPost, "/api/sessions/1/violation", strings.NewReader(`{"kind":"fullscreen_exit","duration_sec":5,"detail":"keluar fullscreen"}`))
+	reqV2.AddCookie(studentCookie)
+	env.handler.ServeHTTP(recV2, reqV2)
+	if recV2.Code != http.StatusOK || !strings.Contains(recV2.Body.String(), `"locked":true`) {
+		t.Fatalf("violation 2 should lock session: %d %s", recV2.Code, recV2.Body.String())
+	}
+
+	// Saving answer while locked is rejected with 423 session_locked
+	recAns := httptest.NewRecorder()
+	reqAns := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(`{"answers":[{"question_id":1,"jawaban":"A","seq":1}]}`))
+	reqAns.AddCookie(studentCookie)
+	env.handler.ServeHTTP(recAns, reqAns)
+	if recAns.Code != http.StatusLocked || !strings.Contains(recAns.Body.String(), `"session_locked"`) {
+		t.Fatalf("expected 423 session_locked while locked, got %d %s", recAns.Code, recAns.Body.String())
+	}
+
+	// Proktor sees violation log (2 entries) & locked=true in monitor
+	recLog := httptest.NewRecorder()
+	reqLog := httptest.NewRequest(http.MethodGet, "/api/panel/sessions/1/violations", nil)
+	reqLog.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recLog, reqLog)
+	if recLog.Code != http.StatusOK || !strings.Contains(recLog.Body.String(), "fullscreen_exit") || !strings.Contains(recLog.Body.String(), "tab_hidden") {
+		t.Fatalf("expected 2 violations in proktor log, got %d %s", recLog.Code, recLog.Body.String())
+	}
+
+	// Proktor unlocks session -> student can save answers again!
+	recUnl := httptest.NewRecorder()
+	reqUnl := httptest.NewRequest(http.MethodPost, "/api/proktor/sessions/1/unlock", nil)
+	reqUnl.AddCookie(adminCookie)
+	env.handler.ServeHTTP(recUnl, reqUnl)
+	if recUnl.Code != http.StatusOK {
+		t.Fatalf("proktor unlock failed: %d %s", recUnl.Code, recUnl.Body.String())
+	}
+
+	recAns2 := httptest.NewRecorder()
+	reqAns2 := httptest.NewRequest(http.MethodPut, "/api/sessions/1/answers", strings.NewReader(`{"answers":[{"question_id":1,"jawaban":"A","seq":1}]}`))
+	reqAns2.AddCookie(studentCookie)
+	env.handler.ServeHTTP(recAns2, reqAns2)
+	if recAns2.Code != http.StatusOK {
+		t.Fatalf("expected 200 saving answer after proktor unlock, got %d %s", recAns2.Code, recAns2.Body.String())
+	}
+}

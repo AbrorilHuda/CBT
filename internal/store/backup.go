@@ -265,10 +265,12 @@ func (s *Store) RestoreFromFile(ctx context.Context, srcPath, backupDir string, 
 		"questions",
 		"exam_sessions",
 		"answers",
+		"session_violations",
 		"auth_sessions",
 		"gladi_reports",
 	}
 	deleteOrder := []string{
+		"session_violations",
 		"answers",
 		"exam_sessions",
 		"auth_sessions",
@@ -368,7 +370,7 @@ func (s *Store) RestoreFromFile(ctx context.Context, srcPath, backupDir string, 
 
 		// Sync sqlite_sequence so subsequent inserts never collide with restored IDs
 		_, _ = tx.Exec(`DELETE FROM sqlite_sequence`)
-		for _, seqTbl := range []string{"users", "exams", "questions", "exam_sessions", "gladi_reports"} {
+		for _, seqTbl := range []string{"users", "exams", "questions", "exam_sessions", "session_violations", "gladi_reports"} {
 			var maxID sql.NullInt64
 			if qErr := tx.QueryRow("SELECT MAX(id) FROM " + seqTbl).Scan(&maxID); qErr == nil && maxID.Valid && maxID.Int64 > 0 {
 				_, _ = tx.Exec(`INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)`, seqTbl, maxID.Int64)

@@ -3,10 +3,12 @@ import {
   ApiError,
   isSessionRevokedError,
   loginStudent,
+  reportViolation,
   saveAnswers,
   sendHeartbeat,
   submitExam,
 } from '../lib/api';
+import { playStudentWarningBeep, unlockAudio } from '../lib/sound';
 import {
   applySyncResults,
   clearLocalAnswers,
@@ -96,6 +98,37 @@ export function ExamWorkspace({
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
   const [toastMsg, setToastMsg] = useState('');
 
+  // Anti-cheat state (config from server, lock persists across refreshes)
+  const antiCheat = readyData.anti_cheat ??
+    startData.anti_cheat ?? {
+      enabled: true,
+      require_fullscreen: true,
+      sound_alert: true,
+      grace_seconds: 3,
+      max_violations: 3,
+    };
+  const supportsFullscreen =
+    typeof document !== 'undefined' &&
+    typeof document.documentElement?.requestFullscreen === 'function';
+
+  const [violationCount, setViolationCount] = useState<number>(
+    readyData.violation_count ?? startData.violation_count ?? 0,
+  );
+  const [locked, setLocked] = useState<boolean>(
+    Boolean(readyData.locked || startData.locked),
+  );
+  const [lockedReason, setLockedReason] = useState<string>(
+    readyData.locked_reason || startData.locked_reason || '',
+  );
+  const [warningDialog, setWarningDialog] = useState<{
+    title: string;
+    message: string;
+    count: number;
+  } | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(
+    () => typeof document !== 'undefined' && Boolean(document.fullscreenElement),
+  );
+
   // Session revocation recovery (401 session_replaced / session_released)
   const [revokedCode, setRevokedCode] = useState<string | null>(null);
   const [reloginPin, setReloginPin] = useState('');
@@ -161,6 +194,10 @@ export function ExamWorkspace({
             // fall through
           }
         }
+      } else if (err instanceof ApiError && err.code === 'session_locked') {
+        setLocked(true);
+        setLockedReason(err.message);
+        setSyncState('offline');
       } else if (err instanceof ApiError && err.code === 'answer_too_long') {
         setSyncState('offline');
         showToast(friendlyErrorMessage(err));
@@ -257,13 +294,27 @@ export function ExamWorkspace({
     return () => window.clearInterval(id);
   }, [executeFinalSubmit, revokedCode]);
 
-  // Periodic lightweight heartbeat every 25s
+  // Periodic lightweight heartbeat (every 25s normal, every 5s while locked so unlock is instant!)
   useEffect(() => {
+    const intervalMs = locked ? 5000 : 25000;
     const id = window.setInterval(async () => {
       if (revokedCode) return;
       try {
         const hb = await sendHeartbeat(sessionId);
         serverOffsetRef.current = hb.server_time - Math.floor(Date.now() / 1000);
+        if (typeof hb.violation_count === 'number') {
+          setViolationCount(hb.violation_count);
+        }
+        if (hb.locked) {
+          setLocked(true);
+          setLockedReason(hb.locked_reason || 'Layar ujian dikunci karena pelanggaran.');
+        } else if (locked && hb.locked === false) {
+          setLocked(false);
+          setLockedReason('');
+          setWarningDialog(null);
+          showToast('Layar ujian telah dibuka kembali oleh Pengawas. Silakan lanjutkan.');
+          void flushPending();
+        }
         if (hb.status === 'selesai' || hb.status === 'menunggu_koreksi') {
           if (!autoSubmittedRef.current) {
             autoSubmittedRef.current = true;
@@ -275,9 +326,176 @@ export function ExamWorkspace({
           setRevokedCode(err.code);
         }
       }
-    }, 25000);
+    }, intervalMs);
     return () => window.clearInterval(id);
-  }, [sessionId, revokedCode, executeFinalSubmit]);
+  }, [sessionId, revokedCode, locked, executeFinalSubmit, flushPending, showToast]);
+
+  // Trigger violation report + offline alarm beep + warning modal / lock
+  const triggerViolation = useCallback(
+    async (kind: string, durationSec: number, humanReason: string) => {
+      if (!antiCheat.enabled || autoSubmittedRef.current || revokedCode) return;
+      if (antiCheat.sound_alert) {
+        playStudentWarningBeep();
+      }
+      try {
+        const res = await reportViolation(sessionId, {
+          kind,
+          duration_sec: durationSec,
+          detail: humanReason,
+        });
+        setViolationCount(res.violation_count);
+        if (res.locked) {
+          setLocked(true);
+          setLockedReason(
+            res.locked_reason ||
+              `Layar terkunci otomatis setelah ${res.violation_count} pelanggaran.`,
+          );
+          setWarningDialog(null);
+        } else {
+          setWarningDialog({
+            title: `Peringatan Pelanggaran #${res.violation_count}${
+              res.max_violations > 0 ? ` dari ${res.max_violations}` : ''
+            }`,
+            message: `${humanReason}. Kejadian ini telah dicatat dan dilaporkan secara langsung ke Pengawas Ruang.${
+              res.max_violations > 0
+                ? ` Jika mencapai ${res.max_violations} kali, layar ujian akan terkunci otomatis.`
+                : ''
+            }`,
+            count: res.violation_count,
+          });
+        }
+      } catch (err) {
+        if (isSessionRevokedError(err)) {
+          setRevokedCode(err.code);
+          return;
+        }
+        setWarningDialog({
+          title: 'Peringatan Pengawasan Ujian',
+          message: `${humanReason}. Mohon tetap berada di halaman ujian sampai selesai.`,
+          count: violationCount + 1,
+        });
+      }
+    },
+    [antiCheat.enabled, antiCheat.sound_alert, sessionId, revokedCode, violationCount],
+  );
+
+  // Anti-cheat listeners: visibilitychange (tab/app switch), fullscreenchange, & copy/contextmenu block
+  useEffect(() => {
+    if (!antiCheat.enabled) return;
+
+    const graceMs = Math.max(1, antiCheat.grace_seconds || 3) * 1000;
+    let hiddenAt: number | null = null;
+    let hiddenTimer: number | null = null;
+    let reportedForCurrentHide = false;
+    let fsExitTimer: number | null = null;
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        hiddenAt = Date.now();
+        reportedForCurrentHide = false;
+        if (hiddenTimer) window.clearTimeout(hiddenTimer);
+        hiddenTimer = window.setTimeout(() => {
+          if (document.hidden && !reportedForCurrentHide) {
+            reportedForCurrentHide = true;
+            const secs = Math.max(antiCheat.grace_seconds || 3, Math.round((Date.now() - (hiddenAt ?? Date.now())) / 1000));
+            void triggerViolation(
+              'tab_hidden',
+              secs,
+              `Anda terdeteksi meninggalkan tab/aplikasi ujian selama ${secs} detik`,
+            );
+          }
+        }, graceMs);
+      } else {
+        if (hiddenTimer) {
+          window.clearTimeout(hiddenTimer);
+          hiddenTimer = null;
+        }
+        if (hiddenAt !== null) {
+          const elapsedSec = Math.round((Date.now() - hiddenAt) / 1000);
+          hiddenAt = null;
+          if (elapsedSec >= (antiCheat.grace_seconds || 3) && !reportedForCurrentHide) {
+            reportedForCurrentHide = true;
+            void triggerViolation(
+              'tab_hidden',
+              elapsedSec,
+              `Anda terdeteksi meninggalkan layar ujian selama ${elapsedSec} detik`,
+            );
+          } else if (reportedForCurrentHide && antiCheat.sound_alert) {
+            // Mobile Chrome suspends audio in background; replay beep immediately on return!
+            playStudentWarningBeep();
+          }
+        }
+      }
+    };
+
+    const onFullscreenChange = () => {
+      const nowFs = Boolean(document.fullscreenElement);
+      setIsFullscreen(nowFs);
+      if (fsExitTimer) {
+        window.clearTimeout(fsExitTimer);
+        fsExitTimer = null;
+      }
+      if (!nowFs && antiCheat.require_fullscreen && supportsFullscreen && !document.hidden) {
+        fsExitTimer = window.setTimeout(() => {
+          if (!document.fullscreenElement && !document.hidden) {
+            void triggerViolation(
+              'fullscreen_exit',
+              antiCheat.grace_seconds || 3,
+              'Anda keluar dari mode layar penuh (Fullscreen) saat ujian berlangsung',
+            );
+          }
+        }, graceMs);
+      }
+    };
+
+    const onContextMenu = (e: MouseEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'TEXTAREA' || tag === 'INPUT') return;
+      e.preventDefault();
+    };
+
+    const onCopyOrCut = (e: ClipboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'TEXTAREA' || tag === 'INPUT') return;
+      e.preventDefault();
+      showToast('Menyalin teks soal dinonaktifkan selama ujian.');
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    document.addEventListener('contextmenu', onContextMenu);
+    document.addEventListener('copy', onCopyOrCut);
+    document.addEventListener('cut', onCopyOrCut);
+
+    return () => {
+      if (hiddenTimer) window.clearTimeout(hiddenTimer);
+      if (fsExitTimer) window.clearTimeout(fsExitTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      document.removeEventListener('contextmenu', onContextMenu);
+      document.removeEventListener('copy', onCopyOrCut);
+      document.removeEventListener('cut', onCopyOrCut);
+    };
+  }, [
+    antiCheat.enabled,
+    antiCheat.grace_seconds,
+    antiCheat.require_fullscreen,
+    antiCheat.sound_alert,
+    supportsFullscreen,
+    triggerViolation,
+    showToast,
+  ]);
+
+  const enterFullscreen = async () => {
+    unlockAudio();
+    if (!supportsFullscreen) return;
+    try {
+      await document.documentElement.requestFullscreen();
+      setIsFullscreen(true);
+    } catch {
+      showToast('Browser menolak layar penuh; lanjutkan di jendela ini tanpa pindah tab.');
+    }
+  };
 
   // Record answer edit (optimistic UI + localStorage + debounced or immediate flush)
   const updateAnswer = useCallback(
@@ -463,7 +681,10 @@ export function ExamWorkspace({
   const essayLen = Array.from(currentAnswer).length;
 
   return (
-    <div className="exam-app">
+    <div
+      className={`exam-app ${antiCheat.enabled ? 'anti-cheat-nosel' : ''}`}
+      onPointerDown={() => unlockAudio()}
+    >
       {/* Sticky Top Header */}
       <header className="exam-header">
         <div className="exam-header-inner">
@@ -511,6 +732,36 @@ export function ExamWorkspace({
       {/* Main Content Grid */}
       <main className="exam-body">
         <article className="question-sheet" aria-label={`Soal nomor ${currentIndex + 1}`}>
+          {antiCheat.enabled &&
+            antiCheat.require_fullscreen &&
+            supportsFullscreen &&
+            !isFullscreen &&
+            !locked && (
+              <div
+                className="alert alert-warn"
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                }}
+              >
+                <span>
+                  Ujian ini menggunakan <strong>Mode Layar Penuh</strong>. Klik tombol di samping
+                  agar tidak tercatat keluar layar.
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ minHeight: 36, padding: '6px 14px', fontSize: '0.84rem' }}
+                  onClick={() => void enterFullscreen()}
+                >
+                  Masuk Layar Penuh
+                </button>
+              </div>
+            )}
+
           {toastMsg && (
             <div className="alert alert-info" role="status">
               <span>{toastMsg}</span>
@@ -978,6 +1229,83 @@ export function ExamWorkspace({
                 {reloginBusy ? 'Memverifikasi...' : 'Masuk Kembali & Lanjutkan'}
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Anti-Cheat Warning Dialog (Dismissible when not yet locked) */}
+      {warningDialog && !locked && (
+        <div
+          className="overlay-backdrop is-centered"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="ac-warn-title"
+        >
+          <div className="modal-card" style={{ borderColor: 'var(--danger)' }}>
+            <span className="badge" style={{ background: 'var(--danger-soft)', borderColor: 'var(--danger-border)', color: 'var(--danger)', alignSelf: 'flex-start' }}>
+              Pengawasan Aktif
+            </span>
+            <h3 id="ac-warn-title" style={{ margin: 0, color: 'var(--danger)' }}>
+              {warningDialog.title}
+            </h3>
+            <p style={{ margin: 0, lineHeight: 1.55, color: 'var(--ink)' }}>
+              {warningDialog.message}
+            </p>
+            <div className="modal-actions">
+              {antiCheat.require_fullscreen && supportsFullscreen && !isFullscreen ? (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-block"
+                  onClick={() => {
+                    setWarningDialog(null);
+                    void enterFullscreen();
+                  }}
+                >
+                  Saya Mengerti — Kembali ke Layar Penuh
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-block"
+                  onClick={() => setWarningDialog(null)}
+                >
+                  Saya Mengerti &amp; Lanjutkan Ujian
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Anti-Cheat Hard Lock Overlay (Requires Proktor Unlock from /panel) */}
+      {locked && !revokedCode && (
+        <div
+          className="overlay-backdrop is-centered"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="ac-lock-title"
+          style={{ background: 'rgba(27, 36, 48, 0.86)' }}
+        >
+          <div className="modal-card" style={{ borderColor: 'var(--danger)' }}>
+            <span className="badge" style={{ background: 'var(--danger-soft)', borderColor: 'var(--danger-border)', color: 'var(--danger)', alignSelf: 'flex-start' }}>
+              Layar Ujian Terkunci
+            </span>
+            <h3 id="ac-lock-title" style={{ margin: 0, color: 'var(--danger)' }}>
+              Panggil Pengawas Ruang untuk Membuka Kunci
+            </h3>
+            <div className="alert alert-error">
+              <span>
+                {lockedReason ||
+                  `Anda tercatat meninggalkan layar ujian sebanyak ${violationCount} kali.`}
+              </span>
+            </div>
+            <div className="alert alert-ok">
+              <span>
+                <strong>Tenang, jawaban Anda tetap aman.</strong> Sisa waktu ujian:{' '}
+                <strong>{formatCountdown(remainingSec)}</strong>. Setelah Pengawas menekan tombol{' '}
+                <em>Buka Kunci</em> di panel, layar ini akan terbuka otomatis dalam beberapa detik.
+              </span>
+            </div>
           </div>
         </div>
       )}
