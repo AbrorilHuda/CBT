@@ -1,14 +1,26 @@
 import { useState } from 'react';
 import {
   isSessionRevokedError,
+  leaveExamToStandby,
   logout,
   markReady,
   preloadMediaAsset,
   startExam,
 } from '../lib/api';
-import { formatBytes, formatDurationLabel, formatExamWindow, friendlyErrorMessage } from '../lib/format';
+import {
+  formatBytes,
+  formatDurationLabel,
+  formatExamWindow,
+  friendlyErrorMessage,
+} from '../lib/format';
 import { unlockAudio } from '../lib/sound';
-import type { ExamInfo, MeSessionSummary, ReadyResponse, StartResponse, UserSummary } from '../types';
+import type {
+  ExamInfo,
+  MeSessionSummary,
+  ReadyResponse,
+  StartResponse,
+  UserSummary,
+} from '../types';
 import { MathContent } from './MathContent';
 
 interface InstructionViewProps {
@@ -16,6 +28,7 @@ interface InstructionViewProps {
   exam: ExamInfo;
   existingSession?: MeSessionSummary;
   onExamReady: (start: StartResponse, ready: ReadyResponse) => void;
+  onBackToStandby: () => void;
   onLoggedOut: () => void;
   onSessionRevoked: (code: string) => void;
 }
@@ -33,11 +46,13 @@ export function InstructionView({
   exam,
   existingSession,
   onExamReady,
+  onBackToStandby,
   onLoggedOut,
   onSessionRevoked,
 }: InstructionViewProps) {
   const [loading, setLoading] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [leavingStandby, setLeavingStandby] = useState(false);
   const [progress, setProgress] = useState<PreloadProgress | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -71,7 +86,6 @@ export function InstructionView({
           bytesTotal: totalBytes,
         });
 
-        // Preload up to 3 media files concurrently for fast WiFi throughput without flooding
         let nextIndex = 0;
         let completed = 0;
         const workerCount = Math.min(3, manifest.length);
@@ -114,7 +128,7 @@ export function InstructionView({
         try {
           await document.documentElement.requestFullscreen();
         } catch {
-          // Browsers may reject fullscreen if async gap was long; ExamWorkspace offers 1-tap button
+          // ExamWorkspace provides 1-tap fullscreen banner if browser declines
         }
       }
       onExamReady(startRes, readyRes);
@@ -129,13 +143,24 @@ export function InstructionView({
     }
   };
 
+  const handleBackStandby = async () => {
+    if (leavingStandby || loading) return;
+    setLeavingStandby(true);
+    try {
+      await leaveExamToStandby();
+    } catch {
+      // ignore
+    }
+    onBackToStandby();
+  };
+
   const handleLogout = async () => {
     if (loggingOut || loading) return;
     setLoggingOut(true);
     try {
       await logout();
     } catch {
-      // ignore network error on logout; clear client state anyway
+      // ignore
     }
     onLoggedOut();
   };
@@ -149,122 +174,177 @@ export function InstructionView({
   })();
 
   return (
-    <main className="page-shell">
-      <div className="instruction-wrap">
-        <header className="student-topbar">
-          <div className="topbar-brand-student">
-            <img src="/logo.png" alt="Logo Ainul Huda" className="brand-logo-topbar" />
-            <div className="student-identity">
-              <span className="student-name">{user.nama}</span>
-              <span className="student-nis">
-                CAT Ainul Huda • NIS: {user.nis}
-                {user.sesi && user.sesi > 0 ? ` • Sesi ${user.sesi}` : ''}
-                {user.kelas ? ` • ${user.kelas}` : ''}
-              </span>
+    <main className="min-h-dvh bg-canvas px-4 sm:px-6 py-5 sm:py-8">
+      <div className="w-full max-w-[780px] mx-auto space-y-5">
+        {/* Top Bar */}
+        <header className="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-sheet border border-line shadow-[0_2px_10px_rgba(24,33,44,0.04)]">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-brand-soft border border-brand-border flex items-center justify-center p-1 shrink-0">
+              <img src="/logo.png" alt="Logo Ainul Huda" className="w-full h-full object-contain" />
+            </div>
+            <div className="min-w-0">
+              <div className="font-bold text-sm sm:text-base text-ink truncate leading-tight">
+                {user.nama}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-3 mt-0.5">
+                <span>CAT Ainul Huda</span>
+                <span>•</span>
+                <span className="font-mono font-semibold text-ink-2">NIS: {user.nis}</span>
+                {user.sesi && user.sesi > 0 ? (
+                  <span className="px-2 py-0.2 rounded-full text-[11px] font-bold bg-brand-soft border border-brand-border text-brand">
+                    Sesi {user.sesi}
+                  </span>
+                ) : null}
+                {user.kelas ? <span>• {user.kelas}</span> : null}
+              </div>
             </div>
           </div>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={handleLogout}
-            disabled={loading || loggingOut}
-          >
-            {loggingOut ? 'Keluar...' : 'Keluar Akun'}
-          </button>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {!isResumingRunning && (
+              <button
+                type="button"
+                onClick={handleBackStandby}
+                disabled={loading || leavingStandby}
+                className="h-9 px-3 rounded-xl border border-line-strong bg-sheet text-xs font-semibold text-ink hover:bg-subtle transition"
+              >
+                {leavingStandby ? '...' : '← Ruang Tunggu'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleLogout}
+              disabled={loading || loggingOut}
+              className="h-9 px-3 rounded-xl text-xs font-semibold text-ink-2 hover:bg-danger-soft hover:text-danger transition"
+            >
+              {loggingOut ? 'Keluar...' : 'Keluar'}
+            </button>
+          </div>
         </header>
 
-        <section className="sheet" aria-labelledby="exam-title">
+        {/* Main Instruction Card */}
+        <section
+          aria-labelledby="exam-title"
+          className="rounded-2xl bg-sheet border border-line p-6 sm:p-8 shadow-[0_12px_36px_rgba(24,33,44,0.07)] space-y-6"
+        >
           <div>
-            <span className="badge badge-accent" style={{ marginBottom: 10 }}>
+            <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-bold bg-brand-soft border border-brand-border text-brand">
               {isResumingRunning ? 'Sesi Sedang Berjalan' : 'Persiapan Ujian'}
             </span>
-            <h1 id="exam-title" className="sheet-title">
+            <h1
+              id="exam-title"
+              className="mt-2.5 text-2xl sm:text-3xl font-bold tracking-tight text-ink m-0"
+            >
               {exam.judul}
             </h1>
           </div>
 
-          <div className="exam-meta-strip">
-            <div className="meta-item">
-              <span className="meta-label">Durasi Pengerjaan</span>
-              <span className="meta-value">{formatDurationLabel(exam.durasi_detik)}</span>
-            </div>
-            <div className="meta-item">
-              <span className="meta-label">Jadwal Jendela Ujian</span>
-              <span className="meta-value">{formatExamWindow(exam.mulai, exam.selesai)}</span>
-            </div>
-            {existingSession && (
-              <div className="meta-item">
-                <span className="meta-label">Status Sesi</span>
-                <span className="meta-value">
-                  {existingSession.status === 'berjalan'
-                    ? 'Berjalan (lanjutkan)'
-                    : 'Menunggu paket siap'}
-                </span>
+          {/* Exam Metadata Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-2xl bg-canvas border border-line">
+            <div>
+              <div className="text-[11px] font-bold uppercase tracking-wider text-ink-3">
+                Durasi Pengerjaan
               </div>
-            )}
+              <div className="text-base font-bold text-ink mt-0.5">
+                {formatDurationLabel(exam.durasi_detik)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] font-bold uppercase tracking-wider text-ink-3">
+                Jadwal Jendela Ujian (24 Jam)
+              </div>
+              <div className="text-sm font-bold text-ink mt-0.5">
+                {formatExamWindow(exam.mulai, exam.selesai)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] font-bold uppercase tracking-wider text-ink-3">
+                Status Sesi
+              </div>
+              <div className="text-sm font-bold text-brand mt-0.5">
+                {existingSession
+                  ? existingSession.status === 'berjalan'
+                    ? 'Berjalan (lanjutkan)'
+                    : 'Menunggu paket siap'
+                  : 'Siap dimulai'}
+              </div>
+            </div>
           </div>
 
-          <div className="rules-box">
-            <h3>Aturan &amp; Petunjuk Pengerjaan</h3>
+          {/* Rules Box */}
+          <div className="rounded-2xl border border-line bg-[#fffefa] p-5 space-y-2">
+            <h3 className="text-sm font-bold uppercase tracking-wider text-ink-2 m-0">
+              Aturan &amp; Petunjuk Pengerjaan
+            </h3>
             {exam.aturan ? (
-              <MathContent html={exam.aturan} />
+              <div className="text-sm text-ink leading-relaxed">
+                <MathContent html={exam.aturan} />
+              </div>
             ) : (
-              <ul>
+              <ul className="list-disc pl-5 text-sm text-ink-2 space-y-1.5 m-0">
                 <li>Pastikan perangkat terhubung ke WiFi ujian selama pengerjaan.</li>
                 <li>Jawaban disimpan otomatis setiap kali Anda memilih opsi atau mengetik esai.</li>
-                <li>Timer baru berjalan setelah paket soal dan gambar selesai diunduh.</li>
+                <li>Jangan keluar dari browser/tab ujian selama mengerjakan agar tidak tercatat sebagai pelanggaran.</li>
+                <li>Jika waktu habis, seluruh jawaban yang tersimpan akan dikumpulkan otomatis oleh server.</li>
               </ul>
             )}
           </div>
 
           {errorMsg && (
-            <div className="alert alert-error" role="alert">
-              <span className="alert-title">Gagal Menyiapkan Paket Ujian</span>
-              <span>{errorMsg}</span>
+            <div
+              role="alert"
+              className="rounded-xl border border-danger-border bg-danger-soft px-4 py-3 text-sm text-danger"
+            >
+              <div className="font-bold">Belum Dapat Memulai</div>
+              <div className="mt-0.5">{errorMsg}</div>
             </div>
           )}
 
           {progress && (
-            <div className="preload-box" role="status" aria-live="polite">
-              <div className="preload-status">
+            <div
+              aria-live="polite"
+              className="rounded-2xl border border-brand-border bg-brand-soft/60 p-4 space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs font-bold text-brand">
                 <span>
                   {progress.phase === 'fetching_pack' && 'Mengunduh paket soal...'}
                   {progress.phase === 'fetching_media' &&
-                    `Mengunduh gambar soal (${progress.filesDone}/${progress.filesTotal})`}
-                  {progress.phase === 'starting_timer' && 'Menyiapkan ruang ujian & memulai timer...'}
+                    `Mengunduh gambar soal (${progress.filesDone}/${progress.filesTotal})...`}
+                  {progress.phase === 'starting_timer' && 'Menyiapkan timer ujian...'}
                 </span>
-                <span>
-                  {progress.phase === 'fetching_media' && progress.bytesTotal > 0
+                <span className="font-mono">
+                  {progress.bytesTotal > 0
                     ? `${formatBytes(progress.bytesDone)} / ${formatBytes(progress.bytesTotal)}`
                     : `${percent}%`}
                 </span>
               </div>
-              <div className="progress-track">
-                <div className="progress-fill" style={{ width: `${percent}%` }} />
+              <div className="h-2.5 rounded-full bg-sheet overflow-hidden border border-brand-border/60">
+                <div
+                  className="h-full bg-brand rounded-full transition-all duration-300"
+                  style={{ width: `${percent}%` }}
+                />
               </div>
             </div>
           )}
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div className="space-y-2.5 pt-1">
             <button
               type="button"
-              className="btn btn-primary btn-block"
-              style={{ minHeight: 52, fontSize: '1rem' }}
               onClick={handleStartFlow}
               disabled={loading}
+              className="w-full h-13 rounded-xl bg-brand text-sheet font-bold text-base hover:bg-brand-hover active:translate-y-[1px] disabled:opacity-60 transition shadow-sm"
             >
               {loading
-                ? 'Sedang Menyiapkan Paket...'
+                ? 'Menyiapkan Paket Soal...'
                 : isResumingRunning
-                  ? 'Lanjutkan Mengerjakan Ujian'
-                  : 'Unduh Paket & Mulai Ujian'}
+                  ? 'Lanjutkan Ujian →'
+                  : 'Unduh Paket & Mulai Ujian →'}
             </button>
-            {!isResumingRunning && (
-              <p className="cta-note">
-                Timer ujian <strong>belum berjalan</strong> selama proses unduh paket. Jika WiFi
-                terputus saat mengunduh, Anda dapat mencoba lagi tanpa kehilangan waktu.
-              </p>
-            )}
+            <p className="text-center text-xs text-ink-3 m-0">
+              {isResumingRunning
+                ? 'Sesi Anda sedang berjalan. Jawaban sebelumnya akan dimuat kembali otomatis.'
+                : 'Timer ujian belum berjalan sampai seluruh soal dan gambar selesai diunduh ke perangkat Anda.'}
+            </p>
           </div>
         </section>
       </div>

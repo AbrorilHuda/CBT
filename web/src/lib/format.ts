@@ -52,7 +52,9 @@ export function friendlyErrorMessage(err: unknown): string {
   }
   switch (err.code) {
     case 'invalid_credentials':
-      return 'NIS, PIN, atau Token Ujian tidak cocok. Periksa kartu ujian Anda atau pastikan token sudah dibuka pengawas.';
+      return 'NIS atau PIN Kartu Ujian tidak cocok. Periksa kembali kartu ujian Anda.';
+    case 'invalid_token':
+      return 'Token ujian tidak ditemukan atau salah. Periksa kembali token dari pengawas ruang.';
     case 'needs_release':
       return 'Akun Anda masih aktif di perangkat lain. Minta pengawas melakukan "Release Sesi" agar Anda bisa masuk di perangkat ini.';
     case 'rate_limited':

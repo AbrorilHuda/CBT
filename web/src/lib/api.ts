@@ -1,7 +1,9 @@
 import type {
+  ExamInfo,
   HeartbeatResponse,
   LoginResponse,
   MeResponse,
+  MeSessionSummary,
   ReadyResponse,
   SaveAnswersResponse,
   SavedAnswer,
@@ -165,7 +167,7 @@ export async function getMe(): Promise<MeResponse> {
 export async function loginStudent(params: {
   nis: string;
   pin: string;
-  token_ujian: string;
+  token_ujian?: string;
   device_id: string;
 }): Promise<LoginResponse> {
   return requestJSON<LoginResponse>('/api/login', {
@@ -173,6 +175,29 @@ export async function loginStudent(params: {
     body: params,
     retries: 2,
     retryOn429: false,
+  });
+}
+
+export interface JoinExamResponse {
+  exam_id: number;
+  exam: ExamInfo;
+  session?: MeSessionSummary;
+  server_time: number;
+}
+
+export async function joinExamByToken(tokenUjian: string): Promise<JoinExamResponse> {
+  return requestJSON<JoinExamResponse>('/api/exams/join', {
+    method: 'POST',
+    body: { token_ujian: tokenUjian },
+    retries: 2,
+    retryOn429: false,
+  });
+}
+
+export async function leaveExamToStandby(): Promise<void> {
+  await requestJSON<{ standby: boolean }>('/api/exams/leave', {
+    method: 'POST',
+    retries: 1,
   });
 }
 

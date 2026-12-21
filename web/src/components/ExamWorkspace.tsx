@@ -132,7 +132,6 @@ export function ExamWorkspace({
   // Session revocation recovery (401 session_replaced / session_released)
   const [revokedCode, setRevokedCode] = useState<string | null>(null);
   const [reloginPin, setReloginPin] = useState('');
-  const [reloginToken, setReloginToken] = useState('');
   const [reloginBusy, setReloginBusy] = useState(false);
   const [reloginErr, setReloginErr] = useState('');
 
@@ -609,7 +608,7 @@ export function ExamWorkspace({
     updateAnswer,
   ]);
 
-  // Handle re-login inside recovery overlay without losing local answer queue
+  // Handle re-login inside recovery overlay without losing local answer queue (PIN only -> auto-resumes running exam)
   const handleRelogin = async (e: FormEvent) => {
     e.preventDefault();
     if (reloginBusy) return;
@@ -618,13 +617,11 @@ export function ExamWorkspace({
     try {
       await loginStudent({
         nis: user.nis,
-        pin: reloginPin.trim().toUpperCase(),
-        token_ujian: reloginToken.trim().toUpperCase(),
+        pin: reloginPin.replace(/\s+/g, '').toUpperCase(),
         device_id: deviceId,
       });
       setRevokedCode(null);
       setReloginPin('');
-      setReloginToken('');
       showToast('Berhasil masuk kembali — menyinkronkan jawaban lokal Anda...');
       window.setTimeout(() => {
         void flushPending();
@@ -646,32 +643,38 @@ export function ExamWorkspace({
   const firstUnansweredIdx = questions.findIndex((q) => !isQuestionAnswered(answers, q.id));
   const firstFlaggedIdx = questions.findIndex((q) => flagged.has(q.id));
 
-  const timerClass =
+  const timerTone =
     remainingSec <= 300
-      ? 'timer-pill timer-urgent'
+      ? 'bg-danger-soft border-danger-border text-danger animate-pulse'
       : remainingSec <= 600
-        ? 'timer-pill timer-warn'
-        : 'timer-pill';
+        ? 'bg-warn-soft border-warn-border text-warn'
+        : 'bg-brand-soft border-brand-border text-brand';
 
-  const syncBadge = (() => {
+  const syncInfo = (() => {
     if (syncState === 'offline') {
       return {
-        cls: 'sync-pill sync-offline',
+        dot: 'bg-danger',
+        cls: 'bg-danger-soft border-danger-border text-danger',
         text: pendingCount > 0 ? `Offline (${pendingCount} antre)` : 'Offline',
       };
     }
     if (syncState === 'saving' || pendingCount > 0) {
       return {
-        cls: 'sync-pill sync-saving',
+        dot: 'bg-warn',
+        cls: 'bg-warn-soft border-warn-border text-warn',
         text: pendingCount > 1 ? `Menyimpan (${pendingCount})` : 'Menyimpan...',
       };
     }
-    return { cls: 'sync-pill sync-ok', text: 'Tersimpan' };
+    return {
+      dot: 'bg-ok',
+      cls: 'bg-ok-soft border-ok-border text-ok',
+      text: 'Tersimpan',
+    };
   })();
 
   if (!currentQuestion) {
     return (
-      <main className="boot-screen">
+      <main className="min-h-dvh bg-canvas flex items-center justify-center p-6 text-ink-2">
         <p>Paket ujian tidak memuat soal.</p>
       </main>
     );
@@ -682,47 +685,69 @@ export function ExamWorkspace({
 
   return (
     <div
-      className={`exam-app ${antiCheat.enabled ? 'anti-cheat-nosel' : ''}`}
+      className={`min-h-dvh bg-canvas flex flex-col ${antiCheat.enabled ? 'anti-cheat-nosel' : ''}`}
       onPointerDown={() => unlockAudio()}
     >
       {/* Sticky Top Header */}
-      <header className="exam-header">
-        <div className="exam-header-inner">
-          <div className="header-brand-group">
-            <img src="/logo.png" alt="Ainul Huda" className="brand-logo-header" />
-            <div className="header-left">
-              <h1 className="header-title">{startData.judul}</h1>
-              <div className="header-sub">
-                <span>{user.nama}</span>
+      <header className="sticky top-0 z-30 bg-sheet/95 backdrop-blur-md border-b border-line">
+        <div className="max-w-[1180px] mx-auto px-3 sm:px-6 py-2.5 flex items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img
+              src="/logo.png"
+              alt="Ainul Huda"
+              className="w-8 h-8 sm:w-9 sm:h-9 object-contain shrink-0"
+            />
+            <div className="min-w-0">
+              <h1 className="text-sm sm:text-base font-bold text-ink truncate m-0 leading-tight">
+                {startData.judul}
+              </h1>
+              <div className="text-[11px] sm:text-xs text-ink-3 flex items-center gap-1.5 truncate">
+                <span className="truncate">{user.nama}</span>
                 <span>•</span>
-                <span>
+                <span className="font-semibold text-ink-2 shrink-0">
                   Terjawab {answeredCount}/{questions.length}
                 </span>
               </div>
             </div>
           </div>
 
-          <div className="header-right">
-            <div className={syncBadge.cls} role="status" aria-live="polite" title={syncBadge.text}>
-              <span className="sync-dot" />
-              <span className="sync-text-hide-xs">{syncBadge.text}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            <div
+              role="status"
+              aria-live="polite"
+              title={syncInfo.text}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${syncInfo.cls}`}
+            >
+              <span className={`w-2 h-2 rounded-full ${syncInfo.dot}`} />
+              <span className="hidden sm:inline">{syncInfo.text}</span>
             </div>
 
-            <div className="font-controls" role="group" aria-label="Ukuran teks soal">
+            <div
+              className="hidden md:inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-subtle border border-line"
+              role="group"
+              aria-label="Ukuran teks soal"
+            >
               {(['sm', 'md', 'lg'] as FontScale[]).map((sc, i) => (
                 <button
                   key={sc}
                   type="button"
-                  className={`font-btn ${fontScale === sc ? 'is-active' : ''}`}
                   onClick={() => onChangeFontScale(sc)}
                   aria-label={`Ukuran teks ${sc === 'sm' ? 'kecil' : sc === 'md' ? 'sedang' : 'besar'}`}
+                  className={`px-2 py-1 rounded-md text-xs font-bold transition ${
+                    fontScale === sc
+                      ? 'bg-sheet text-brand shadow-xs'
+                      : 'text-ink-2 hover:text-ink'
+                  }`}
                 >
                   {i === 0 ? 'A-' : i === 1 ? 'A' : 'A+'}
                 </button>
               ))}
             </div>
 
-            <div className={timerClass} aria-label={`Sisa waktu ${formatCountdown(remainingSec)}`}>
+            <div
+              aria-label={`Sisa waktu ${formatCountdown(remainingSec)}`}
+              className={`px-3 py-1.5 rounded-xl border font-mono font-extrabold text-sm sm:text-base tabular-nums tracking-tight ${timerTone}`}
+            >
               {formatCountdown(remainingSec)}
             </div>
           </div>
@@ -730,32 +755,24 @@ export function ExamWorkspace({
       </header>
 
       {/* Main Content Grid */}
-      <main className="exam-body">
-        <article className="question-sheet" aria-label={`Soal nomor ${currentIndex + 1}`}>
+      <main className="flex-1 w-full max-w-[1180px] mx-auto px-3 sm:px-6 pt-4 sm:pt-6 pb-24 lg:pb-10 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_308px] gap-5 items-start">
+        <article
+          aria-label={`Soal nomor ${currentIndex + 1}`}
+          className="rounded-2xl bg-sheet border border-line p-4 sm:p-7 shadow-[0_2px_12px_rgba(24,33,44,0.04)] flex flex-col gap-5"
+        >
           {antiCheat.enabled &&
             antiCheat.require_fullscreen &&
             supportsFullscreen &&
             !isFullscreen &&
             !locked && (
-              <div
-                className="alert alert-warn"
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: 10,
-                }}
-              >
+              <div className="rounded-xl border border-warn-border bg-warn-soft px-4 py-3 text-sm text-warn flex flex-wrap items-center justify-between gap-2.5">
                 <span>
-                  Ujian ini menggunakan <strong>Mode Layar Penuh</strong>. Klik tombol di samping
-                  agar tidak tercatat keluar layar.
+                  Ujian ini menggunakan <strong>Mode Layar Penuh</strong>. Klik tombol di samping agar tidak tercatat keluar layar.
                 </span>
                 <button
                   type="button"
-                  className="btn btn-primary"
-                  style={{ minHeight: 36, padding: '6px 14px', fontSize: '0.84rem' }}
                   onClick={() => void enterFullscreen()}
+                  className="h-9 px-3.5 rounded-lg bg-brand text-sheet text-xs font-bold hover:bg-brand-hover transition"
                 >
                   Masuk Layar Penuh
                 </button>
@@ -763,26 +780,32 @@ export function ExamWorkspace({
             )}
 
           {toastMsg && (
-            <div className="alert alert-info" role="status">
-              <span>{toastMsg}</span>
+            <div
+              role="status"
+              className="rounded-xl border border-brand-border bg-brand-soft px-4 py-2.5 text-sm text-brand font-medium"
+            >
+              {toastMsg}
             </div>
           )}
 
           {syncState === 'offline' && pendingCount > 0 && (
-            <div className="alert alert-warn" role="status">
-              <span>
-                Koneksi ke server sedang terganggu. <strong>{pendingCount} jawaban Anda aman</strong>{' '}
-                di perangkat ini dan akan terkirim otomatis begitu WiFi kembali stabil.
-              </span>
+            <div
+              role="status"
+              className="rounded-xl border border-warn-border bg-warn-soft px-4 py-3 text-sm text-warn"
+            >
+              Koneksi ke server sedang terganggu. <strong>{pendingCount} jawaban Anda aman</strong>{' '}
+              di perangkat ini dan akan terkirim otomatis begitu WiFi kembali stabil.
             </div>
           )}
 
-          <div className="question-head">
-            <div className="question-num-row">
-              <span className="question-num-pill">
-                Soal {currentIndex + 1} <span style={{ color: 'var(--ink-muted)', fontWeight: 500 }}>dari {questions.length}</span>
+          {/* Question Metadata Row */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3.5 border-b border-line">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-base sm:text-lg font-extrabold text-ink">
+                Soal {currentIndex + 1}{' '}
+                <span className="text-ink-3 font-medium text-sm">dari {questions.length}</span>
               </span>
-              <span className="badge badge-accent">
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-brand-soft border border-brand-border text-brand">
                 {currentQuestion.tipe === 'pilihan_ganda'
                   ? 'Pilihan Ganda'
                   : currentQuestion.tipe === 'esai'
@@ -790,25 +813,32 @@ export function ExamWorkspace({
                     : currentQuestion.tipe}
               </span>
               {currentQuestion.poin > 0 && (
-                <span className="badge">
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-subtle border border-line text-ink-2">
                   {Number.isInteger(currentQuestion.poin)
                     ? `${currentQuestion.poin} poin`
                     : `${currentQuestion.poin.toFixed(1)} poin`}
                 </span>
               )}
               {currentQuestion.group_id && (
-                <span className="badge badge-warn">Wacana: {currentQuestion.group_id}</span>
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-warn-soft border border-warn-border text-warn">
+                  Wacana: {currentQuestion.group_id}
+                </span>
               )}
             </div>
 
-            {/* Compact mobile font switcher inside sheet head */}
-            <div className="font-controls font-controls-mobile" aria-label="Ukuran huruf">
+            {/* Compact mobile font switcher */}
+            <div
+              className="inline-flex md:hidden items-center gap-0.5 p-0.5 rounded-lg bg-subtle border border-line"
+              aria-label="Ukuran huruf"
+            >
               {(['sm', 'md', 'lg'] as FontScale[]).map((sc, i) => (
                 <button
                   key={sc}
                   type="button"
-                  className={`font-btn ${fontScale === sc ? 'is-active' : ''}`}
                   onClick={() => onChangeFontScale(sc)}
+                  className={`px-2 py-0.5 rounded-md text-xs font-bold ${
+                    fontScale === sc ? 'bg-sheet text-brand shadow-xs' : 'text-ink-2'
+                  }`}
                 >
                   {i === 0 ? 'A-' : i === 1 ? 'A' : 'A+'}
                 </button>
@@ -816,9 +846,9 @@ export function ExamWorkspace({
             </div>
           </div>
 
-          {/* Dedicated question media image (if present) */}
+          {/* Dedicated question media image */}
           {currentQuestion.media && (
-            <figure className="question-media-figure">
+            <figure className="m-0 flex flex-col items-start gap-1.5">
               <img
                 src={`/media/${currentQuestion.media}`}
                 alt={`Gambar soal nomor ${currentIndex + 1}`}
@@ -829,10 +859,9 @@ export function ExamWorkspace({
                     alt: `Gambar soal nomor ${currentIndex + 1}`,
                   })
                 }
+                className="max-h-[340px] max-w-full rounded-xl border border-line bg-white cursor-zoom-in"
               />
-              <figcaption className="question-media-caption">
-                Ketuk gambar untuk memperbesar
-              </figcaption>
+              <figcaption className="text-xs text-ink-3">Ketuk gambar untuk memperbesar</figcaption>
             </figure>
           )}
 
@@ -844,7 +873,7 @@ export function ExamWorkspace({
 
           {/* Answer Input Area */}
           {currentQuestion.tipe === 'pilihan_ganda' && Array.isArray(currentQuestion.opsi) ? (
-            <div className="options-list" role="radiogroup" aria-label="Pilihan jawaban">
+            <div className="space-y-2.5" role="radiogroup" aria-label="Pilihan jawaban">
               {currentQuestion.opsi.map((opt) => {
                 const selected = currentAnswer === opt.kode;
                 return (
@@ -853,11 +882,23 @@ export function ExamWorkspace({
                     type="button"
                     role="radio"
                     aria-checked={selected}
-                    className={`option-btn ${selected ? 'is-selected' : ''}`}
                     onClick={() => updateAnswer(currentQuestion.id, opt.kode, true)}
+                    className={`w-full text-left flex items-start gap-3.5 p-3.5 sm:p-4 rounded-xl border-2 transition ${
+                      selected
+                        ? 'bg-brand-soft/80 border-brand shadow-xs'
+                        : 'bg-[#fffefa] border-line hover:border-brand-border hover:bg-canvas/60'
+                    }`}
                   >
-                    <span className="option-key">{opt.kode}</span>
-                    <div className="option-body">
+                    <span
+                      className={`w-8 h-8 rounded-full text-sm font-extrabold flex items-center justify-center shrink-0 mt-0.5 transition ${
+                        selected
+                          ? 'bg-brand text-sheet'
+                          : 'bg-subtle text-ink-2 border border-line-strong'
+                      }`}
+                    >
+                      {opt.kode}
+                    </span>
+                    <div className="flex-1 min-w-0 pt-0.5">
                       <MathContent
                         html={opt.teks}
                         onImageClick={(src, alt) => setLightbox({ src, alt })}
@@ -868,13 +909,15 @@ export function ExamWorkspace({
               })}
             </div>
           ) : currentQuestion.tipe === 'esai' ? (
-            <div className="essay-wrap">
-              <label htmlFor={`essay-${currentQuestion.id}`} style={{ fontWeight: 600, fontSize: '0.9rem' }}>
+            <div className="space-y-2">
+              <label
+                htmlFor={`essay-${currentQuestion.id}`}
+                className="block text-sm font-bold text-ink"
+              >
                 Jawaban Esai Anda
               </label>
               <textarea
                 id={`essay-${currentQuestion.id}`}
-                className="essay-input"
                 placeholder="Ketik jawaban esai Anda dengan jelas di sini..."
                 value={currentAnswer}
                 maxLength={essayMax}
@@ -886,41 +929,47 @@ export function ExamWorkspace({
                     void flushPending();
                   }
                 }}
+                className="w-full min-h-[190px] p-4 rounded-xl border-2 border-line-strong bg-[#fffefa] text-base leading-relaxed text-ink focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft resize-y"
               />
-              <div className="essay-footer">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-3">
                 <span>Tersimpan otomatis beberapa saat setelah Anda berhenti mengetik.</span>
-                <span className={essayLen > essayMax ? 'essay-counter-over' : ''}>
+                <span className={essayLen > essayMax ? 'text-danger font-bold' : 'font-mono'}>
                   {essayLen.toLocaleString('id-ID')} / {essayMax.toLocaleString('id-ID')} karakter
                 </span>
               </div>
             </div>
           ) : (
-            /* Required safe fallback for unknown question types (OpenAPI v0.4.0) */
-            <div className="alert alert-warn" role="status">
-              <span className="alert-title">Tipe Soal Belum Didukung</span>
-              <span>
-                Tipe soal <code>{currentQuestion.tipe}</code> belum didukung oleh versi aplikasi ini.
-                Anda tetap dapat melanjutkan mengerjakan soal lainnya dan melapor ke pengawas ruang.
-              </span>
+            <div
+              role="status"
+              className="rounded-xl border border-warn-border bg-warn-soft px-4 py-3 text-sm text-warn"
+            >
+              <div className="font-bold">Tipe Soal Belum Didukung</div>
+              <div className="mt-0.5">
+                Tipe soal <code className="font-mono">{currentQuestion.tipe}</code> belum didukung oleh versi aplikasi ini. Anda tetap dapat melanjutkan mengerjakan soal lainnya dan melapor ke pengawas ruang.
+              </div>
             </div>
           )}
 
           {/* Desktop Action Footer */}
-          <div className="desktop-q-actions">
+          <div className="hidden lg:flex items-center justify-between gap-3 pt-4 border-t border-line">
             <button
               type="button"
-              className="btn btn-secondary"
               disabled={currentIndex === 0}
               onClick={() => goToQuestion(currentIndex - 1)}
+              className="h-11 px-4 rounded-xl border border-line-strong bg-sheet text-sm font-semibold text-ink hover:bg-subtle disabled:opacity-40 transition"
             >
               ← Sebelumnya
             </button>
 
             <button
               type="button"
-              className={`btn btn-flag ${currentFlagged ? 'is-flagged' : ''}`}
               onClick={() => toggleFlag(currentQuestion.id)}
               aria-pressed={currentFlagged}
+              className={`h-11 px-4 rounded-xl border text-sm font-bold transition ${
+                currentFlagged
+                  ? 'bg-warn-soft border-warn-border text-warn'
+                  : 'bg-sheet border-line-strong text-ink-2 hover:bg-warn-soft/50 hover:text-warn'
+              }`}
             >
               {currentFlagged ? '★ Ditandai Ragu-ragu' : '☆ Tandai Ragu-ragu'}
             </button>
@@ -928,30 +977,33 @@ export function ExamWorkspace({
             {currentIndex < questions.length - 1 ? (
               <button
                 type="button"
-                className="btn btn-primary"
                 onClick={() => goToQuestion(currentIndex + 1)}
+                className="h-11 px-5 rounded-xl bg-brand text-sheet text-sm font-bold hover:bg-brand-hover transition"
               >
                 Berikutnya →
               </button>
             ) : (
               <button
                 type="button"
-                className="btn btn-danger"
                 onClick={() => setSubmitOpen(true)}
+                className="h-11 px-5 rounded-xl bg-danger text-sheet text-sm font-bold hover:bg-danger-hover transition"
               >
                 Periksa &amp; Kumpulkan
               </button>
             )}
           </div>
 
-          <div className="keyboard-tip">
-            Pintasan keyboard: tombol <strong>A–E</strong> (atau 1–5) untuk memilih jawaban, panah{' '}
-            <strong>← / →</strong> untuk berpindah soal.
+          <div className="hidden lg:block text-xs text-ink-3">
+            Pintasan keyboard: tombol <strong className="text-ink-2">A–E</strong> (atau 1–5) untuk memilih jawaban, panah{' '}
+            <strong className="text-ink-2">← / →</strong> untuk berpindah soal.
           </div>
         </article>
 
         {/* Desktop Sticky Navigator Sidebar */}
-        <aside className="desktop-sidebar" aria-label="Navigasi nomor soal">
+        <aside
+          aria-label="Navigasi nomor soal"
+          className="hidden lg:block sticky top-[76px] rounded-2xl bg-sheet border border-line p-4 shadow-[0_2px_12px_rgba(24,33,44,0.04)]"
+        >
           <QuestionNavigator
             questions={questions}
             answers={answers}
@@ -964,30 +1016,37 @@ export function ExamWorkspace({
       </main>
 
       {/* Mobile Sticky Thumb Bar */}
-      <nav className="mobile-bottom-bar" aria-label="Navigasi cepat mobile">
+      <nav
+        aria-label="Navigasi cepat mobile"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-35 bg-sheet/97 backdrop-blur-md border-t border-line px-2.5 pt-2 pb-[calc(8px+env(safe-area-inset-bottom,0px))] grid grid-cols-[auto_1fr_auto_auto] gap-2 items-center"
+      >
         <button
           type="button"
-          className="mobile-bar-btn"
           disabled={currentIndex === 0}
           onClick={() => goToQuestion(currentIndex - 1)}
           aria-label="Soal sebelumnya"
+          className="h-11 px-3 rounded-xl border border-line-strong bg-sheet text-sm font-semibold text-ink disabled:opacity-40"
         >
           ‹ Prev
         </button>
 
         <button
           type="button"
-          className="mobile-bar-btn"
           onClick={() => setMobileNavOpen(true)}
+          className="h-11 px-3 rounded-xl border border-line-strong bg-canvas text-sm font-bold text-ink truncate"
         >
           Daftar ({answeredCount}/{questions.length})
         </button>
 
         <button
           type="button"
-          className={`mobile-bar-btn ${currentFlagged ? 'flagged' : ''}`}
           onClick={() => toggleFlag(currentQuestion.id)}
           aria-pressed={currentFlagged}
+          className={`h-11 px-3 rounded-xl border text-sm font-bold ${
+            currentFlagged
+              ? 'bg-warn-soft border-warn-border text-warn'
+              : 'bg-sheet border-line-strong text-ink-2'
+          }`}
         >
           {currentFlagged ? '★ Ragu' : '☆ Ragu'}
         </button>
@@ -995,18 +1054,17 @@ export function ExamWorkspace({
         {currentIndex < questions.length - 1 ? (
           <button
             type="button"
-            className="mobile-bar-btn primary"
             onClick={() => goToQuestion(currentIndex + 1)}
             aria-label="Soal berikutnya"
+            className="h-11 px-3.5 rounded-xl bg-brand text-sheet text-sm font-bold"
           >
             Next ›
           </button>
         ) : (
           <button
             type="button"
-            className="mobile-bar-btn primary"
-            style={{ background: 'var(--danger)', borderColor: 'var(--danger)' }}
             onClick={() => setSubmitOpen(true)}
+            className="h-11 px-3.5 rounded-xl bg-danger text-sheet text-sm font-bold"
           >
             Selesai
           </button>
@@ -1206,18 +1264,6 @@ export function ExamWorkspace({
                   placeholder="8 karakter PIN"
                   value={reloginPin}
                   onChange={(e) => setReloginPin(e.target.value.toUpperCase())}
-                  required
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="relogin-token">Token Ujian</label>
-                <input
-                  id="relogin-token"
-                  type="text"
-                  className="input input-code"
-                  placeholder="Token ujian aktif"
-                  value={reloginToken}
-                  onChange={(e) => setReloginToken(e.target.value.toUpperCase())}
                   required
                 />
               </div>

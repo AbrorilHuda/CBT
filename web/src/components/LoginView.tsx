@@ -12,7 +12,6 @@ interface LoginViewProps {
 export function LoginView({ deviceId, onSuccess }: LoginViewProps) {
   const [nis, setNis] = useState(() => getLastNIS());
   const [pin, setPin] = useState('');
-  const [token, setToken] = useState('');
   const [showPin, setShowPin] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorCode, setErrorCode] = useState('');
@@ -32,12 +31,11 @@ export function LoginView({ deviceId, onSuccess }: LoginViewProps) {
     if (submitting || lockoutSec > 0) return;
 
     const cleanNis = nis.trim();
-    const cleanPin = pin.trim().toUpperCase();
-    const cleanToken = token.trim().toUpperCase();
+    const cleanPin = pin.replace(/\s+/g, '').toUpperCase();
 
-    if (!cleanNis || !cleanPin || !cleanToken) {
+    if (!cleanNis || !cleanPin) {
       setErrorCode('validation');
-      setErrorMsg('Lengkapi NIS, PIN kartu ujian, dan Token Ujian terlebih dahulu.');
+      setErrorMsg('Lengkapi NIS dan PIN Kartu Ujian terlebih dahulu.');
       return;
     }
 
@@ -49,7 +47,6 @@ export function LoginView({ deviceId, onSuccess }: LoginViewProps) {
       const res = await loginStudent({
         nis: cleanNis,
         pin: cleanPin,
-        token_ujian: cleanToken,
         device_id: deviceId,
       });
       saveLastNIS(cleanNis);
@@ -112,13 +109,13 @@ export function LoginView({ deviceId, onSuccess }: LoginViewProps) {
             <ol className="mt-6 space-y-3.5 list-none p-0">
               {[
                 <>
-                  Masukkan <strong>NIS</strong> dan <strong>PIN 8 karakter</strong> sesuai kartu ujian Anda.
+                  Masuk lebih awal memakai <strong>NIS</strong> dan <strong>PIN 8 karakter</strong> sesuai kartu ujian Anda.
                 </>,
                 <>
-                  Isi <strong>Token Ujian</strong> yang dibagikan oleh pengawas ruang.
+                  Tunggu dengan tenang di <strong>Mode Standby</strong> sampai pengawas membagikan Token Ujian.
                 </>,
                 <>
-                  Waktu ujian baru berjalan setelah seluruh soal &amp; gambar selesai diunduh.
+                  Masukkan <strong>Token Ujian</strong> di ruang tunggu — waktu baru berjalan setelah seluruh soal &amp; gambar selesai diunduh.
                 </>,
               ].map((content, idx) => (
                 <li
@@ -139,7 +136,7 @@ export function LoginView({ deviceId, onSuccess }: LoginViewProps) {
           </div>
         </aside>
 
-        {/* Right Student Sign-In Form */}
+        {/* Right Student Sign-In Form (NIS + PIN only) */}
         <section
           className="p-6 sm:p-9 lg:p-11 flex flex-col justify-center gap-5"
           aria-labelledby="login-heading"
@@ -162,7 +159,7 @@ export function LoginView({ deviceId, onSuccess }: LoginViewProps) {
               Masuk Peserta Ujian
             </h2>
             <p className="mt-1 text-sm text-ink-2">
-              Gunakan data pada kartu ujian dan token dari pengawas ruang.
+              Login memakai NIS dan PIN pada kartu ujian Anda untuk masuk ke ruang tunggu (standby).
             </p>
           </div>
 
@@ -170,7 +167,7 @@ export function LoginView({ deviceId, onSuccess }: LoginViewProps) {
             <div
               role="alert"
               className={`rounded-xl border px-4 py-3 text-sm ${
-                errorCode === 'needs_release' || errorCode === 'shift_not_open'
+                errorCode === 'needs_release'
                   ? 'border-warn-border bg-warn-soft text-warn'
                   : 'border-danger-border bg-danger-soft text-danger'
               }`}
@@ -178,11 +175,9 @@ export function LoginView({ deviceId, onSuccess }: LoginViewProps) {
               <div className="font-bold">
                 {errorCode === 'needs_release'
                   ? 'Perlu Release Sesi oleh Pengawas'
-                  : errorCode === 'shift_not_open'
-                    ? 'Bukan Jadwal Sesi Anda'
-                    : errorCode === 'rate_limited'
-                      ? 'Login Ditunda Sementara'
-                      : 'Gagal Masuk'}
+                  : errorCode === 'rate_limited'
+                    ? 'Login Ditunda Sementara'
+                    : 'Gagal Masuk'}
               </div>
               <div className="mt-0.5">{errorMsg}</div>
             </div>
@@ -205,7 +200,7 @@ export function LoginView({ deviceId, onSuccess }: LoginViewProps) {
                 onChange={(e) => setNis(e.target.value)}
                 disabled={submitting}
                 required
-                className="w-full h-11 px-3.5 rounded-xl border border-line-strong bg-[#fffefa] text-sm text-ink placeholder:text-ink-3/70 focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft transition"
+                className="w-full h-12 px-3.5 rounded-xl border border-line-strong bg-[#fffefa] text-base text-ink placeholder:text-ink-3/70 focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft transition"
               />
             </div>
 
@@ -221,13 +216,13 @@ export function LoginView({ deviceId, onSuccess }: LoginViewProps) {
                   autoComplete="current-password"
                   autoCapitalize="characters"
                   spellCheck={false}
-                  maxLength={12}
+                  maxLength={14}
                   placeholder="••••••••"
                   value={pin}
                   onChange={(e) => setPin(e.target.value.toUpperCase())}
                   disabled={submitting}
                   required
-                  className="w-full h-11 pl-3.5 pr-16 rounded-xl border border-line-strong bg-[#fffefa] font-mono font-bold tracking-[0.12em] uppercase text-sm text-ink placeholder:text-ink-3/70 focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft transition"
+                  className="w-full h-12 pl-3.5 pr-16 rounded-xl border border-line-strong bg-[#fffefa] font-mono font-bold tracking-[0.14em] uppercase text-base text-ink placeholder:text-ink-3/70 focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft transition"
                 />
                 <button
                   type="button"
@@ -239,41 +234,20 @@ export function LoginView({ deviceId, onSuccess }: LoginViewProps) {
                 </button>
               </div>
               <p className="text-[11px] text-ink-3 m-0">
-                PIN tidak memakai angka 0/1 atau huruf O/I untuk mencegah salah baca.
+                PIN tidak memakai angka 0/1 atau huruf O/I untuk mencegah salah baca. Token ujian dimasukkan di dalam ruang tunggu.
               </p>
-            </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="token" className="block text-sm font-semibold text-ink">
-                Token Ujian
-              </label>
-              <input
-                id="token"
-                name="token"
-                type="text"
-                autoComplete="off"
-                autoCapitalize="characters"
-                spellCheck={false}
-                maxLength={16}
-                placeholder="Contoh: KZK97C"
-                value={token}
-                onChange={(e) => setToken(e.target.value.toUpperCase())}
-                disabled={submitting}
-                required
-                className="w-full h-11 px-3.5 rounded-xl border border-line-strong bg-[#fffefa] font-mono font-bold tracking-[0.14em] uppercase text-sm text-ink placeholder:text-ink-3/70 focus:outline-none focus:border-brand focus:ring-4 focus:ring-brand-soft transition"
-              />
             </div>
 
             <button
               type="submit"
               disabled={submitting || lockoutSec > 0}
-              className="w-full h-12 rounded-xl bg-brand text-sheet font-bold text-base hover:bg-brand-hover active:translate-y-[1px] disabled:opacity-60 transition shadow-sm mt-1"
+              className="w-full h-12 rounded-xl bg-brand text-sheet font-bold text-base hover:bg-brand-hover active:translate-y-[1px] disabled:opacity-60 transition shadow-sm mt-2"
             >
               {submitting
                 ? 'Memeriksa akun...'
                 : lockoutSec > 0
                   ? `Tunggu ${lockoutSec} detik...`
-                  : 'Masuk ke Ruang Ujian'}
+                  : 'Masuk ke Ruang Tunggu'}
             </button>
           </form>
 

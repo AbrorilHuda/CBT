@@ -152,7 +152,9 @@ type LoginResult struct {
 }
 
 // LoginStudent authenticates a student using NIS, per-student PIN (HMAC-SHA256 constant-time),
-// active exam token (constant-time), and device_id.
+// optional active exam token (constant-time), and device_id.
+// When examToken is empty, the student enters Standby Mode (exam_id=0) unless they already have
+// an actively running ('berjalan') exam session to resume automatically.
 // Enforces device-aware single active session: same device_id replaces immediately; different
 // device_id is rejected with ErrNeedsRelease while active within activeWindowSec.
 func (s *Service) LoginStudent(ctx context.Context, nis, pin, examToken, deviceID, userAgent string) (*LoginResult, error) {
@@ -160,7 +162,7 @@ func (s *Service) LoginStudent(ctx context.Context, nis, pin, examToken, deviceI
 	pin = strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(pin)), " ", "")
 	examToken = strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(examToken)), " ", "")
 	deviceID = strings.TrimSpace(deviceID)
-	if nis == "" || pin == "" || examToken == "" {
+	if nis == "" || pin == "" {
 		return nil, ErrInvalidCredentials
 	}
 	if deviceID == "" {
@@ -183,12 +185,67 @@ func (s *Service) LoginStudent(ctx context.Context, nis, pin, examToken, deviceI
 		return nil, ErrInvalidCredentials
 	}
 
+	nowUnix := s.now().Unix()
+	var matchedExam *store.Exam
+	if examToken != "" {
+		var matchErr error
+		matchedExam, matchErr = s.matchOpenExamByToken(ctx, user, examToken, nowUnix)
+		if matchErr != nil {
+			return nil, matchErr
+		}
+	} else {
+		// Standby login: automatically resume if the student already has a running exam session
+		if runningExamID, rErr := s.store.FindRunningExamIDForUser(ctx, user.ID); rErr == nil && runningExamID > 0 {
+			if ex, exErr := s.store.GetExamByID(ctx, runningExamID); exErr == nil && ex != nil {
+				matchedExam = ex
+			}
+		}
+	}
+
+	rawToken, tokenHash, err := GenerateToken()
+	if err != nil {
+		return nil, err
+	}
+
+	var examID int64
+	if matchedExam != nil {
+		examID = matchedExam.ID
+	}
+
+	sess := store.AuthSession{
+		TokenHash: tokenHash,
+		UserID:    user.ID,
+		ExamID:    examID,
+		DeviceID:  truncateStr(deviceID, 128),
+		Perangkat: truncateStr(userAgent, 200),
+		CreatedAt: nowUnix,
+		LastSeen:  nowUnix,
+	}
+	if err := s.store.ReplaceAuthSessionWithPolicy(ctx, sess, s.activeWindowSec); err != nil {
+		if errors.Is(err, store.ErrNeedsRelease) {
+			return nil, ErrNeedsRelease
+		}
+		return nil, err
+	}
+
+	return &LoginResult{
+		User:     user,
+		RawToken: rawToken,
+		ExamID:   examID,
+		Exam:     matchedExam,
+	}, nil
+}
+
+func (s *Service) matchOpenExamByToken(ctx context.Context, user *store.User, examToken string, nowUnix int64) (*store.Exam, error) {
+	examToken = strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(examToken)), " ", "")
+	if examToken == "" {
+		return nil, ErrInvalidCredentials
+	}
 	exams, err := s.store.ListExams(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	nowUnix := s.now().Unix()
 	var matchedExam *store.Exam
 	var windowErr error
 	var tokenClosed bool
@@ -218,34 +275,25 @@ func (s *Service) LoginStudent(ctx context.Context, nis, pin, examToken, deviceI
 		}
 		return nil, ErrInvalidCredentials
 	}
+	return matchedExam, nil
+}
 
-	rawToken, tokenHash, err := GenerateToken()
+// JoinExamByToken binds an authenticated student's standby auth session to the exam matching examToken.
+func (s *Service) JoinExamByToken(ctx context.Context, tokenHash string, user *store.User, examToken string) (*store.Exam, error) {
+	nowUnix := s.now().Unix()
+	ex, err := s.matchOpenExamByToken(ctx, user, examToken, nowUnix)
 	if err != nil {
 		return nil, err
 	}
-
-	sess := store.AuthSession{
-		TokenHash: tokenHash,
-		UserID:    user.ID,
-		ExamID:    matchedExam.ID,
-		DeviceID:  truncateStr(deviceID, 128),
-		Perangkat: truncateStr(userAgent, 200),
-		CreatedAt: nowUnix,
-		LastSeen:  nowUnix,
-	}
-	if err := s.store.ReplaceAuthSessionWithPolicy(ctx, sess, s.activeWindowSec); err != nil {
-		if errors.Is(err, store.ErrNeedsRelease) {
-			return nil, ErrNeedsRelease
-		}
+	if err := s.store.UpdateAuthSessionExam(ctx, tokenHash, ex.ID, nowUnix); err != nil {
 		return nil, err
 	}
+	return ex, nil
+}
 
-	return &LoginResult{
-		User:     user,
-		RawToken: rawToken,
-		ExamID:   matchedExam.ID,
-		Exam:     matchedExam,
-	}, nil
+// LeaveExamToStandby unbinds exam_id on the student's auth session so they return to standby mode.
+func (s *Service) LeaveExamToStandby(ctx context.Context, tokenHash string) error {
+	return s.store.UpdateAuthSessionExam(ctx, tokenHash, 0, s.now().Unix())
 }
 
 // LoginAdmin authenticates an admin, proktor, or guru using NIS and bcrypt password.

@@ -153,6 +153,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/login", s.instrument("login", http.HandlerFunc(s.handleLogin)))
 	s.mux.Handle("GET /api/me", s.instrument("me", s.requireAuth(http.HandlerFunc(s.handleMe))))
 	s.mux.Handle("POST /api/logout", s.instrument("logout", s.requireAuth(http.HandlerFunc(s.handleLogout))))
+	s.mux.Handle("POST /api/exams/join", s.instrument("join_exam", s.requireStudent(http.HandlerFunc(s.handleJoinExamByToken))))
+	s.mux.Handle("POST /api/exams/leave", s.instrument("leave_exam", s.requireStudent(http.HandlerFunc(s.handleLeaveExamToStandby))))
 	s.mux.Handle("POST /api/exams/{id}/start", s.instrument("start", s.requireStudent(http.HandlerFunc(s.handleStartExam))))
 	s.mux.Handle("PUT /api/sessions/{id}/answers", s.instrument("save_answer", s.requireStudent(http.HandlerFunc(s.handleSaveAnswers))))
 	s.mux.Handle("POST /api/sessions/{id}/ready", s.instrument("ready", s.requireStudent(http.HandlerFunc(s.handleReady))))
@@ -425,6 +427,80 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"logged_out": true})
+}
+
+type joinExamReq struct {
+	TokenUjian string `json:"token_ujian"`
+	Token      string `json:"token"`
+}
+
+func (s *Server) handleJoinExamByToken(w http.ResponseWriter, r *http.Request) {
+	user := userFromContext(r.Context())
+	authSess := authSessionFromContext(r.Context())
+	if user == nil || authSess == nil {
+		writeErrorCode(w, http.StatusUnauthorized, "unauthorized", "sesi tidak valid")
+		return
+	}
+	var req joinExamReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	tok := req.TokenUjian
+	if tok == "" {
+		tok = req.Token
+	}
+	if strings.TrimSpace(tok) == "" {
+		writeErrorCode(w, http.StatusBadRequest, "invalid_token", "token ujian wajib diisi")
+		return
+	}
+	ex, err := s.authSvc.JoinExamByToken(r.Context(), authSess.TokenHash, user, tok)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrInvalidCredentials):
+			writeErrorCode(w, http.StatusUnauthorized, "invalid_token", "token ujian tidak ditemukan atau salah")
+		case errors.Is(err, auth.ErrExamTokenClosed):
+			writeErrorCode(w, http.StatusUnauthorized, "token_closed", "pintu token ujian masih ditutup oleh pengawas")
+		case errors.Is(err, store.ErrShiftNotOpen):
+			writeErrorCode(w, http.StatusForbidden, "shift_not_open", err.Error())
+		case errors.Is(err, store.ErrExamNotOpen):
+			writeErrorCode(w, http.StatusForbidden, "exam_not_open", "jadwal ujian belum dibuka atau sudah berakhir")
+		default:
+			s.logger.Error("join exam by token failed", "user_id", user.ID, "err", err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+		}
+		return
+	}
+
+	examInfo, sessSummary, serverTime, err := s.examSvc.GetMeExamAndSession(r.Context(), ex.ID, user.ID)
+	if err != nil {
+		s.logger.Error("get session after join failed", "user_id", user.ID, "exam_id", ex.ID, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	payload := map[string]any{
+		"exam_id":     ex.ID,
+		"exam":        examInfo,
+		"server_time": serverTime,
+	}
+	if sessSummary != nil {
+		payload["session"] = sessSummary
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleLeaveExamToStandby(w http.ResponseWriter, r *http.Request) {
+	authSess := authSessionFromContext(r.Context())
+	if authSess == nil {
+		writeErrorCode(w, http.StatusUnauthorized, "unauthorized", "sesi tidak valid")
+		return
+	}
+	if err := s.authSvc.LeaveExamToStandby(r.Context(), authSess.TokenHash); err != nil {
+		s.logger.Error("leave exam to standby failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"standby": true})
 }
 
 func (s *Server) handleProktorRelease(w http.ResponseWriter, r *http.Request) {

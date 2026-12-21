@@ -671,3 +671,80 @@ func TestFlexibleStudentShiftsEnforcementAndBulkAssign(t *testing.T) {
 		t.Fatalf("expected Sesi 2 student to login after flexible schedule update, got %d %s", recL2Again.Code, recL2Again.Body.String())
 	}
 }
+
+func TestStudentStandbyLoginAndJoinExamByToken(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// 1. Student logs in with NIS + PIN only (no token_ujian -> Standby Mode!)
+	recLogin := httptest.NewRecorder()
+	reqLogin := httptest.NewRequest(
+		http.MethodPost,
+		"/api/login",
+		strings.NewReader(fmt.Sprintf(`{"nis":"nis0001","pin":"%s","device_id":"hp-standby-1"}`, env.pins["NIS0001"])),
+	)
+	env.handler.ServeHTTP(recLogin, reqLogin)
+	if recLogin.Code != http.StatusOK {
+		t.Fatalf("expected 200 standby login with lowercase nis and no token, got %d %s", recLogin.Code, recLogin.Body.String())
+	}
+	var studentCookie *http.Cookie
+	for _, c := range recLogin.Result().Cookies() {
+		if c.Name == "cat_session" {
+			studentCookie = c
+		}
+	}
+	if studentCookie == nil {
+		t.Fatalf("expected session cookie on standby login")
+	}
+
+	// 2. GET /api/me shows user in standby (no exam attached yet)
+	recMe1 := httptest.NewRecorder()
+	reqMe1 := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	reqMe1.AddCookie(studentCookie)
+	env.handler.ServeHTTP(recMe1, reqMe1)
+	if recMe1.Code != http.StatusOK || strings.Contains(recMe1.Body.String(), `"exam_id"`) {
+		t.Fatalf("expected standby /api/me without exam_id, got %d %s", recMe1.Code, recMe1.Body.String())
+	}
+
+	// 3. Join with wrong token fails with 401 invalid_token
+	recBad := httptest.NewRecorder()
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/exams/join", strings.NewReader(`{"token_ujian":"SALAH9"}`))
+	reqBad.AddCookie(studentCookie)
+	env.handler.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized || !strings.Contains(recBad.Body.String(), "invalid_token") {
+		t.Fatalf("expected 401 invalid_token, got %d %s", recBad.Code, recBad.Body.String())
+	}
+
+	// 4. Join with valid token binds exam_id and returns exam info
+	recJoin := httptest.NewRecorder()
+	reqJoin := httptest.NewRequest(http.MethodPost, "/api/exams/join", strings.NewReader(fmt.Sprintf(`{"token_ujian":"%s"}`, env.token)))
+	reqJoin.AddCookie(studentCookie)
+	env.handler.ServeHTTP(recJoin, reqJoin)
+	if recJoin.Code != http.StatusOK || !strings.Contains(recJoin.Body.String(), `"exam_id"`) {
+		t.Fatalf("expected 200 join exam, got %d %s", recJoin.Code, recJoin.Body.String())
+	}
+
+	// 5. GET /api/me now has exam attached
+	recMe2 := httptest.NewRecorder()
+	reqMe2 := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	reqMe2.AddCookie(studentCookie)
+	env.handler.ServeHTTP(recMe2, reqMe2)
+	if recMe2.Code != http.StatusOK || !strings.Contains(recMe2.Body.String(), `"exam_id"`) {
+		t.Fatalf("expected /api/me with exam_id after join, got %d %s", recMe2.Code, recMe2.Body.String())
+	}
+
+	// 6. Leave back to standby clears exam_id
+	recLeave := httptest.NewRecorder()
+	reqLeave := httptest.NewRequest(http.MethodPost, "/api/exams/leave", nil)
+	reqLeave.AddCookie(studentCookie)
+	env.handler.ServeHTTP(recLeave, reqLeave)
+	if recLeave.Code != http.StatusOK {
+		t.Fatalf("expected 200 leave to standby, got %d %s", recLeave.Code, recLeave.Body.String())
+	}
+	recMe3 := httptest.NewRecorder()
+	reqMe3 := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	reqMe3.AddCookie(studentCookie)
+	env.handler.ServeHTTP(recMe3, reqMe3)
+	if recMe3.Code != http.StatusOK || strings.Contains(recMe3.Body.String(), `"exam_id"`) {
+		t.Fatalf("expected standby /api/me after leave, got %d %s", recMe3.Code, recMe3.Body.String())
+	}
+}

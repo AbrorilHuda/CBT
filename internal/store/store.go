@@ -630,6 +630,37 @@ func (s *Store) ReplaceAuthSessionWithPolicy(ctx context.Context, sess AuthSessi
 	return err
 }
 
+func (s *Store) UpdateAuthSessionExam(ctx context.Context, tokenHash string, examID int64, nowUnix int64) error {
+	return s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(
+			`UPDATE auth_sessions SET exam_id = ?, last_seen = ? WHERE token_hash = ? AND revoked_reason = ''`,
+			examID, nowUnix, tokenHash,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return OpError{Err: ErrNotFound}
+		}
+		return nil
+	})
+}
+
+// FindRunningExamIDForUser returns the exam_id of a student's currently running exam session, or 0 if none.
+func (s *Store) FindRunningExamIDForUser(ctx context.Context, userID int64) (int64, error) {
+	var examID int64
+	err := s.readDB.QueryRowContext(
+		ctx,
+		`SELECT exam_id FROM exam_sessions WHERE user_id = ? AND status = 'berjalan' ORDER BY id DESC LIMIT 1`,
+		userID,
+	).Scan(&examID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return examID, err
+}
+
 func (s *Store) ReleaseUserAuthSession(ctx context.Context, userID int64) (int64, error) {
 	var updated int64
 	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {

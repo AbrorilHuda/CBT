@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { getMe, markReady, startExam } from './lib/api';
+import { getMe, markReady, startExam, type JoinExamResponse } from './lib/api';
 import { getDeviceId, getSavedFontScale, saveFontScale, type FontScale } from './lib/device';
 import type {
   ExamInfo,
@@ -15,10 +15,12 @@ import { CompletedView } from './components/CompletedView';
 import { ExamWorkspace } from './components/ExamWorkspace';
 import { InstructionView } from './components/InstructionView';
 import { LoginView } from './components/LoginView';
+import { StandbyView } from './components/StandbyView';
 
 type AppView =
   | { kind: 'booting' }
   | { kind: 'login' }
+  | { kind: 'standby'; user: UserSummary }
   | {
       kind: 'instruction';
       user: UserSummary;
@@ -50,22 +52,13 @@ export function App() {
     saveFontScale(next);
   }, []);
 
-  const bootstrap = useCallback(async () => {
-    setView({ kind: 'booting' });
-    try {
-      const me = await getMe();
-      if (!me.user || me.user.role !== 'murid' || !me.exam) {
-        // Non-student account or no exam attached -> send to login screen
-        setView({ kind: 'login' });
-        return;
-      }
-
-      const sess = me.session;
+  const enterExamFlow = useCallback(
+    async (user: UserSummary, exam: ExamInfo, sess?: MeSessionSummary) => {
       if (sess && (sess.status === 'selesai' || sess.status === 'menunggu_koreksi')) {
         setView({
           kind: 'completed',
-          user: me.user,
-          examTitle: me.exam.judul,
+          user,
+          examTitle: exam.judul,
           status: sess.status,
           needsManualGrading: sess.status === 'menunggu_koreksi',
         });
@@ -73,15 +66,14 @@ export function App() {
       }
 
       if (sess && sess.status === 'berjalan') {
-        // Automatically resume running session (refresh / reopened tab)
         try {
           const [startRes, readyRes] = await Promise.all([
-            startExam(me.exam.id),
+            startExam(exam.id),
             markReady(sess.session_id),
           ]);
           setView({
             kind: 'exam',
-            user: me.user,
+            user,
             startData: startRes,
             readyData: readyRes,
           });
@@ -93,14 +85,34 @@ export function App() {
 
       setView({
         kind: 'instruction',
-        user: me.user,
-        exam: me.exam,
+        user,
+        exam,
         session: sess,
       });
+    },
+    [],
+  );
+
+  const bootstrap = useCallback(async () => {
+    setView({ kind: 'booting' });
+    try {
+      const me = await getMe();
+      if (!me.user || me.user.role !== 'murid') {
+        setView({ kind: 'login' });
+        return;
+      }
+
+      if (!me.exam) {
+        // Student is logged in and waiting in Standby Mode (no exam joined yet)
+        setView({ kind: 'standby', user: me.user });
+        return;
+      }
+
+      await enterExamFlow(me.user, me.exam, me.session);
     } catch {
       setView({ kind: 'login' });
     }
-  }, []);
+  }, [enterExamFlow]);
 
   useEffect(() => {
     void bootstrap();
@@ -111,21 +123,34 @@ export function App() {
       window.location.href = '/panel';
       return;
     }
-    // Re-query /api/me so we immediately detect if student already has a running/finished session
     await bootstrap();
+  };
+
+  const handleJoinedExam = async (user: UserSummary, res: JoinExamResponse) => {
+    await enterExamFlow(user, res.exam, res.session);
   };
 
   return (
     <div className={`font-scale-${fontScale}`}>
       {view.kind === 'booting' && (
-        <main className="boot-screen">
+        <main className="min-h-dvh bg-canvas flex flex-col items-center justify-center gap-3.5 text-ink-2">
           <div className="spinner" aria-hidden="true" />
-          <span>Menyiapkan aplikasi ujian...</span>
+          <span className="text-sm font-medium">Menyiapkan aplikasi ujian...</span>
         </main>
       )}
 
       {view.kind === 'login' && (
         <LoginView deviceId={deviceId} onSuccess={(res) => void handleLoginSuccess(res)} />
+      )}
+
+      {view.kind === 'standby' && (
+        <StandbyView
+          user={view.user}
+          deviceId={deviceId}
+          onJoinedExam={(res) => void handleJoinedExam(view.user, res)}
+          onLoggedOut={() => setView({ kind: 'login' })}
+          onSessionRevoked={() => setView({ kind: 'login' })}
+        />
       )}
 
       {view.kind === 'instruction' && (
@@ -141,6 +166,7 @@ export function App() {
               readyData,
             })
           }
+          onBackToStandby={() => setView({ kind: 'standby', user: view.user })}
           onLoggedOut={() => setView({ kind: 'login' })}
           onSessionRevoked={() => setView({ kind: 'login' })}
         />
@@ -174,6 +200,7 @@ export function App() {
           status={view.status}
           skor={view.skor}
           needsManualGrading={view.needsManualGrading}
+          onBackToStandby={() => setView({ kind: 'standby', user: view.user })}
           onLoggedOut={() => setView({ kind: 'login' })}
         />
       )}
