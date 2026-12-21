@@ -328,6 +328,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeErrorCode(w, http.StatusForbidden, "shift_not_open", err.Error())
 			return
 		}
+		if errors.Is(err, store.ErrExamNotOpen) {
+			writeErrorCode(w, http.StatusForbidden, "exam_not_open", "jadwal ujian belum dibuka atau sudah berakhir")
+			return
+		}
+		if errors.Is(err, auth.ErrExamTokenClosed) {
+			writeErrorCode(w, http.StatusUnauthorized, "token_closed", "pintu token ujian masih ditutup oleh pengawas")
+			return
+		}
 		s.logger.Error("login failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return

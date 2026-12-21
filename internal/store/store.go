@@ -308,7 +308,8 @@ func applyMigration(db *sql.DB, name, sqlText string) (err error) {
 func (s *Store) GetUserByNIS(ctx context.Context, nis string) (*User, error) {
 	var u User
 	err := s.readDB.QueryRowContext(ctx,
-		`SELECT id, nis, nama, role, kelas, sesi, password_hash, pin_hmac FROM users WHERE nis = ?`, nis,
+		`SELECT id, nis, nama, role, kelas, sesi, password_hash, pin_hmac FROM users WHERE LOWER(nis) = LOWER(?)`,
+		strings.TrimSpace(nis),
 	).Scan(&u.ID, &u.NIS, &u.Nama, &u.Role, &u.Kelas, &u.Sesi, &u.PasswordHash, &u.PinHMAC)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound

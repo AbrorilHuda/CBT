@@ -608,9 +608,13 @@ export function MonitorTab({
                         <button
                           key={sh.sesi}
                           type="button"
-                          onClick={() =>
-                            setSesiFilter((cur) => (cur === String(sh.sesi) ? 'all' : String(sh.sesi)))
-                          }
+                          onClick={() => {
+                            const nextSesi = sesiFilter === String(sh.sesi) ? 'all' : String(sh.sesi);
+                            setSesiFilter(nextSesi);
+                            if (nextSesi !== 'all' && statusFilter === 'joined' && examCounts.joined === 0) {
+                              setStatusFilter('all');
+                            }
+                          }}
                           title="Klik untuk memfilter tabel khusus sesi ini"
                           className={`px-2.5 py-1 rounded-full text-xs font-semibold border transition ${
                             active
@@ -859,9 +863,25 @@ export function MonitorTab({
                 {filtered.length === 0 ? (
                   <tr>
                     <td colSpan={9} className="text-center text-ink-3 py-8 px-4 text-sm">
-                      {statusFilter === 'joined' && !search.trim()
-                        ? 'Belum ada santri yang masuk ke ujian ini. Buka pintu token agar santri bisa login.'
-                        : 'Tidak ada peserta yang cocok dengan filter.'}
+                      {statusFilter === 'joined' && !search.trim() ? (
+                        <div className="flex flex-col items-center gap-2.5">
+                          <span>
+                            Belum ada santri yang login ke ujian ini (terdaftar{' '}
+                            <strong className="text-ink">{allParticipants.length}</strong> santri).
+                          </span>
+                          {allParticipants.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setStatusFilter('all')}
+                              className="h-9 px-4 rounded-xl border border-line-strong bg-sheet text-xs font-semibold text-ink hover:bg-subtle transition"
+                            >
+                              Tampilkan Semua Santri Terdaftar ({allParticipants.length})
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        'Tidak ada peserta yang cocok dengan filter.'
+                      )}
                     </td>
                   </tr>
                 ) : (

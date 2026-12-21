@@ -32,6 +32,7 @@ var (
 	ErrSessionReplaced    = errors.New("session_replaced")
 	ErrSessionReleased    = errors.New("session_released")
 	ErrRateLimited        = errors.New("rate_limited")
+	ErrExamTokenClosed    = errors.New("exam_token_closed")
 )
 
 type ServiceOptions struct {
@@ -116,7 +117,7 @@ func GenerateUnambiguousCode(length int) (string, error) {
 
 // ComputePinHMAC computes hex(HMAC-SHA256(normalizedPIN, serverSecret)).
 func ComputePinHMAC(pin, secret string) string {
-	norm := strings.ToUpper(strings.TrimSpace(pin))
+	norm := strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(pin)), " ", "")
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(norm))
 	return hex.EncodeToString(mac.Sum(nil))
@@ -156,8 +157,8 @@ type LoginResult struct {
 // device_id is rejected with ErrNeedsRelease while active within activeWindowSec.
 func (s *Service) LoginStudent(ctx context.Context, nis, pin, examToken, deviceID, userAgent string) (*LoginResult, error) {
 	nis = strings.TrimSpace(nis)
-	pin = strings.ToUpper(strings.TrimSpace(pin))
-	examToken = strings.ToUpper(strings.TrimSpace(examToken))
+	pin = strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(pin)), " ", "")
+	examToken = strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(examToken)), " ", "")
 	deviceID = strings.TrimSpace(deviceID)
 	if nis == "" || pin == "" || examToken == "" {
 		return nil, ErrInvalidCredentials
@@ -189,22 +190,31 @@ func (s *Service) LoginStudent(ctx context.Context, nis, pin, examToken, deviceI
 
 	nowUnix := s.now().Unix()
 	var matchedExam *store.Exam
-	var shiftErr error
+	var windowErr error
+	var tokenClosed bool
 	for i := range exams {
 		e := &exams[i]
 		// Always compare in constant time without short-circuiting the loop.
-		ok := ConstantTimeEqual(strings.ToUpper(e.Token), examToken)
-		if ok && e.TokenActive {
-			if winErr := store.CheckExamAccessWindow(e.Mulai, e.Selesai, e.SettingsJSON, user.Sesi, nowUnix); winErr == nil {
-				matchedExam = e
-			} else if errors.Is(winErr, store.ErrShiftNotOpen) {
-				shiftErr = winErr
-			}
+		ok := ConstantTimeEqual(strings.ToUpper(strings.TrimSpace(e.Token)), examToken)
+		if !ok {
+			continue
+		}
+		if !e.TokenActive {
+			tokenClosed = true
+			continue
+		}
+		if winErr := store.CheckExamAccessWindow(e.Mulai, e.Selesai, e.SettingsJSON, user.Sesi, nowUnix); winErr == nil {
+			matchedExam = e
+		} else {
+			windowErr = winErr
 		}
 	}
 	if matchedExam == nil {
-		if shiftErr != nil {
-			return nil, shiftErr
+		if windowErr != nil {
+			return nil, windowErr
+		}
+		if tokenClosed {
+			return nil, ErrExamTokenClosed
 		}
 		return nil, ErrInvalidCredentials
 	}
