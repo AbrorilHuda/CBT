@@ -20,6 +20,11 @@ Seluruh aplikasi (server Go, database SQLite tertanam, aplikasi ujian santri, pa
 | ![Ruang Proktor dan Monitoring Live](image-docs/dashboard.png) | ![Halaman Masuk Peserta Ujian Santri](image-docs/siswa.png) |
 | *Kontrol token 3 menit, filter sesi, bunyi lonceng pengawas, antrean anti-curang, dan buka kunci sesi.* | *Santri masuk lewat HP/laptop memakai NIS & PIN 8 karakter ke Mode Standby, lalu masukkan Token Ujian.* |
 
+**5. Contoh Hasil Cetak Kartu Peserta (Putih Polos Hemat Tinta)**
+
+![Contoh Cetak Kartu Peserta CAT Ainul Huda](image-docs/example-kartu-peserta.png)
+*Layout 2 kolom siap cetak berlogo Ainul Huda lengkap dengan NIS, Kelas/Ruang, Sesi & jadwal jam fleksibel, serta PIN login 8 karakter.*
+
 ---
 
 ## Pembaruan Terbaru
@@ -68,7 +73,10 @@ Setelah masuk ke dashboard, ikuti urutan persiapan berikut:
 
 ![Ruang Proktor dan Monitoring Live](image-docs/dashboard.png)
 
-1. **Santri & Kartu PIN** → Tambah atau impor daftar santri dari Excel/CSV (`NIS, Nama, Kelas, Sesi`) → klik **Bagi Otomatis** bila dibagi 2/3 sesi → klik **Cetak Kartu Ujian** (kertas putih polos hemat tinta memuat NIS, Nama, **Kelas/Ruang**, Sesi/Jam fleksibel, dan PIN 8 karakter berlogo Ainul Huda).
+1. **Santri & Kartu PIN** → Tambah atau impor daftar santri dari Excel/CSV (`NIS, Nama, Kelas, Sesi`) → klik **Bagi Otomatis** bila dibagi 2/3 sesi → klik **Cetak Kartu Ujian** (kertas putih polos hemat tinta memuat NIS, Nama, **Kelas/Ruang**, Sesi/Jam fleksibel, dan PIN 8 karakter berlogo Ainul Huda):
+
+   ![Contoh Cetak Kartu Peserta CAT Ainul Huda](image-docs/example-kartu-peserta.png)
+
 2. **Ujian & Bank Soal** → Buat jadwal ujian (format **24 jam**), atur durasi, jadwal **Sesi Gelombang** (opsional) & **Pengawasan Anti-Curang**, lalu tambah soal Pilihan Ganda / Esai memakai **Editor Visual** (seperti Microsoft Word, tanpa perlu mengetik kode HTML; tersedia tombol tabel, rumus matematika, dan unggah gambar). Akun khusus **`guru`** atau **`proktor`** dapat dibuat di tab **Santri & Kartu PIN → Akun Staf**.
 3. **Ruang Proktor** → Pilih ujian yang akan berlangsung lalu klik **Buka & Acak Token (3 Mnt)** saat ujian dimulai (token otomatis berlaku 3 menit dengan hitung mundur live dan wajib acak baru jika sudah kedaluwarsa). Pastikan tombol **🔔 Bunyi Pengawas: NYALA** aktif agar laptop pengawas berbunyi bila ada santri keluar dari tab/aplikasi.
 4. **Sistem & Backup** → Catat alamat LAN (`http://<IP-LAPTOP>:8080/`) atau tampilkan **QR Code (`/qr`)** ke proyektor/papan agar santri bisa langsung membuka halaman ujian dari HP/laptop mereka.
