@@ -65,6 +65,16 @@ function isJoinedExam(p: MonitorParticipant): boolean {
   return Boolean(p.session_id) || p.status !== 'belum_mulai' || p.has_active_login;
 }
 
+interface LiveViolationAlert {
+  userId: number;
+  sessionId?: number;
+  nis: string;
+  nama: string;
+  violationCount: number;
+  locked: boolean;
+  at: number; // unix sec
+}
+
 export function MonitorTab({
   exams,
   overview,
@@ -79,7 +89,7 @@ export function MonitorTab({
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('joined');
   const [msg, setMsg] = useState('');
-  const [liveAlert, setLiveAlert] = useState('');
+  const [liveAlerts, setLiveAlerts] = useState<LiveViolationAlert[]>([]);
   const [busyAction, setBusyAction] = useState<string>('');
 
   // Violation Log Modal state
@@ -107,7 +117,7 @@ export function MonitorTab({
   useEffect(() => {
     prevViolationsRef.current = new Map();
     baselineReadyRef.current = false;
-    setLiveAlert('');
+    setLiveAlerts([]);
   }, [selectedExamId]);
 
   const loadMonitor = useCallback(async () => {
@@ -136,12 +146,49 @@ export function MonitorTab({
         if (soundEnabledRef.current) {
           playProctorAlertChime();
         }
-        const first = newlyFlagged[0];
-        const lockedNote = first.locked ? ' (SESI TERKUNCI)' : '';
-        const moreNote =
-          newlyFlagged.length > 1 ? ` (+${newlyFlagged.length - 1} santri lainnya)` : '';
-        setLiveAlert(
-          `Peringatan Anti-Curang: ${first.nama} (${first.nis}) keluar dari ujian (${first.violation_count}x)${lockedNote}${moreNote}.`,
+        const nowSec = Math.floor(Date.now() / 1000);
+        setLiveAlerts((prev) => {
+          const byUser = new Map<number, LiveViolationAlert>();
+          for (const item of prev) {
+            byUser.set(item.userId, item);
+          }
+          for (const p of newlyFlagged) {
+            byUser.set(p.user_id, {
+              userId: p.user_id,
+              sessionId: p.session_id,
+              nis: p.nis,
+              nama: p.nama,
+              violationCount: p.violation_count || 0,
+              locked: p.locked,
+              at: p.last_violation_at || nowSec,
+            });
+          }
+          return Array.from(byUser.values())
+            .sort((a, b) => {
+              if (a.locked !== b.locked) return a.locked ? -1 : 1;
+              return b.at - a.at;
+            })
+            .slice(0, 30);
+        });
+      } else {
+        // Keep existing alert items synced if another proktor unlocked a student
+        const latestByUser = new Map<number, MonitorParticipant>();
+        for (const p of res.participants) {
+          latestByUser.set(p.user_id, p);
+        }
+        setLiveAlerts((prev) =>
+          prev.length === 0
+            ? prev
+            : prev.map((item) => {
+                const fresh = latestByUser.get(item.userId);
+                if (!fresh) return item;
+                return {
+                  ...item,
+                  sessionId: fresh.session_id ?? item.sessionId,
+                  violationCount: fresh.violation_count || item.violationCount,
+                  locked: fresh.locked,
+                };
+              }),
         );
       }
 
@@ -229,6 +276,7 @@ export function MonitorTab({
     try {
       await panelApi.unlockSession(sessionId);
       setMsg(`Kunci ujian ${nama} (${nis}) berhasil dibuka. Santri bisa langsung melanjutkan.`);
+      setLiveAlerts((prev) => prev.filter((a) => a.sessionId !== sessionId));
       if (logTarget?.session_id === sessionId) {
         setLogTarget((prev) =>
           prev ? { ...prev, locked: false, active_strikes: 0, locked_reason: '' } : null,
@@ -497,28 +545,125 @@ export function MonitorTab({
             </div>
           )}
 
-          {liveAlert && (
-            <div
-              className="alert alert-danger"
-              role="alert"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-                flexWrap: 'wrap',
-              }}
-            >
-              <span>{liveAlert}</span>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setLiveAlert('')}
+          {liveAlerts.length > 0 && (() => {
+            const lockedInFeed = liveAlerts.filter((a) => a.locked).length;
+            return (
+              <div
+                className={`proctor-alert-feed ${lockedInFeed > 0 ? 'has-locked' : ''}`}
+                role="region"
+                aria-live="polite"
+                aria-label="Notifikasi Anti-Curang Langsung"
               >
-                Tutup Notifikasi
-              </button>
-            </div>
-          )}
+                <div className="proctor-alert-head">
+                  <div className="proctor-alert-title">
+                    <span className="alert-pulse-dot" aria-hidden="true" />
+                    <span>
+                      Peringatan Anti-Curang: {liveAlerts.length} Santri Keluar Ujian
+                      {lockedInFeed > 0 ? ` (${lockedInFeed} Terkunci)` : ''}
+                    </span>
+                  </div>
+                  <div className="toolbar-row" style={{ gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setStatusFilter(lockedInFeed > 0 ? 'locked' : 'violations')}
+                    >
+                      Lihat di Tabel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setLiveAlerts([])}
+                    >
+                      Tandai Semua Dibaca
+                    </button>
+                  </div>
+                </div>
+                <div className="proctor-alert-list">
+                  {liveAlerts.map((alert) => {
+                    const matched = allParticipants.find((p) => p.user_id === alert.userId);
+                    return (
+                      <div
+                        key={alert.userId}
+                        className={`proctor-alert-item ${alert.locked ? 'is-locked' : ''}`}
+                      >
+                        <div className="proctor-alert-info">
+                          <span className="proctor-alert-time">{formatClock(alert.at)}</span>
+                          <span className="proctor-alert-name">{alert.nama}</span>
+                          <span className="proctor-alert-nis">({alert.nis})</span>
+                          {alert.locked ? (
+                            <span className="badge badge-danger">
+                              Terkunci · {alert.violationCount}x
+                            </span>
+                          ) : (
+                            <span className="badge badge-warn">
+                              Keluar {alert.violationCount}x
+                            </span>
+                          )}
+                        </div>
+                        <div className="proctor-alert-actions">
+                          {alert.sessionId && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() =>
+                                void openViolationLog(
+                                  matched ?? {
+                                    user_id: alert.userId,
+                                    nis: alert.nis,
+                                    nama: alert.nama,
+                                    session_id: alert.sessionId,
+                                    status: 'berjalan',
+                                    answered_count: 0,
+                                    total_questions: 0,
+                                    remaining_seconds: 0,
+                                    has_active_login: true,
+                                    online: true,
+                                    violation_count: alert.violationCount,
+                                    active_strikes: alert.violationCount,
+                                    locked: alert.locked,
+                                  },
+                                )
+                              }
+                            >
+                              Log
+                            </button>
+                          )}
+                          {alert.locked && alert.sessionId && (
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              disabled={busyAction === `unlock-${alert.sessionId}`}
+                              onClick={() =>
+                                void handleUnlock(alert.sessionId!, alert.nis, alert.nama)
+                              }
+                            >
+                              {busyAction === `unlock-${alert.sessionId}`
+                                ? 'Membuka...'
+                                : 'Buka Kunci'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="alert-dismiss-btn"
+                            title="Tutup notifikasi santri ini"
+                            aria-label={`Tutup notifikasi ${alert.nama}`}
+                            onClick={() =>
+                              setLiveAlerts((prev) =>
+                                prev.filter((item) => item.userId !== alert.userId),
+                              )
+                            }
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
 
           {msg && (
             <div className="alert alert-info" role="status">

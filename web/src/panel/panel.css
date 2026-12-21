@@ -681,6 +681,153 @@
   }
 }
 
+/* ---------- Live Proctor Anti-Cheat Alert Feed ---------- */
+.proctor-alert-feed {
+  border: 1.5px solid var(--warn-border);
+  border-radius: var(--radius-md);
+  background: var(--bg-sheet);
+  overflow: hidden;
+  box-shadow: 0 4px 14px rgba(180, 83, 9, 0.08);
+}
+
+.proctor-alert-feed.has-locked {
+  border-color: var(--danger-border);
+  box-shadow: 0 4px 16px rgba(185, 28, 28, 0.11);
+}
+
+.proctor-alert-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--warn-soft);
+  border-bottom: 1px solid var(--warn-border);
+}
+
+.proctor-alert-feed.has-locked .proctor-alert-head {
+  background: var(--danger-soft);
+  border-bottom-color: var(--danger-border);
+}
+
+.proctor-alert-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--warn);
+}
+
+.proctor-alert-feed.has-locked .proctor-alert-title {
+  color: var(--danger);
+}
+
+.alert-pulse-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 0 currentColor;
+  animation: alertPulse 1.8s infinite;
+}
+
+@keyframes alertPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(185, 28, 28, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(185, 28, 28, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(185, 28, 28, 0);
+  }
+}
+
+.proctor-alert-list {
+  max-height: 230px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.proctor-alert-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-sheet);
+}
+
+.proctor-alert-item:last-child {
+  border-bottom: 0;
+}
+
+.proctor-alert-item.is-locked {
+  background: #fff8f8;
+}
+
+.proctor-alert-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.proctor-alert-time {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  background: var(--bg-subtle);
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+
+.proctor-alert-name {
+  font-weight: 700;
+  font-size: 0.92rem;
+  color: var(--ink);
+}
+
+.proctor-alert-nis {
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  color: var(--ink-secondary);
+}
+
+.proctor-alert-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.alert-dismiss-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 1.05rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.alert-dismiss-btn:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border);
+  color: var(--ink);
+}
+
 /* ---------- Clean Print Mode for Kartu Ujian ---------- */
 @media print {
   body {
