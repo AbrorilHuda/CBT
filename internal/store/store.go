@@ -28,6 +28,7 @@ var (
 	ErrNeedsRelease    = errors.New("needs_release")
 	ErrSessionNotReady = errors.New("session not ready: call /ready first")
 	ErrExamNotOpen     = errors.New("exam is outside its allowed time window")
+	ErrShiftNotOpen    = errors.New("student shift is outside its allowed time window")
 	ErrAnswerTooLong   = errors.New("answer exceeds maximum allowed length")
 	ErrInvalidSeq      = errors.New("answer seq must be >= 1")
 	ErrSessionLocked   = errors.New("session locked by anti-cheat: ask proctor to unlock")
@@ -307,8 +308,8 @@ func applyMigration(db *sql.DB, name, sqlText string) (err error) {
 func (s *Store) GetUserByNIS(ctx context.Context, nis string) (*User, error) {
 	var u User
 	err := s.readDB.QueryRowContext(ctx,
-		`SELECT id, nis, nama, role, password_hash, pin_hmac FROM users WHERE nis = ?`, nis,
-	).Scan(&u.ID, &u.NIS, &u.Nama, &u.Role, &u.PasswordHash, &u.PinHMAC)
+		`SELECT id, nis, nama, role, kelas, sesi, password_hash, pin_hmac FROM users WHERE nis = ?`, nis,
+	).Scan(&u.ID, &u.NIS, &u.Nama, &u.Role, &u.Kelas, &u.Sesi, &u.PasswordHash, &u.PinHMAC)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -321,8 +322,8 @@ func (s *Store) GetUserByNIS(ctx context.Context, nis string) (*User, error) {
 func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
 	var u User
 	err := s.readDB.QueryRowContext(ctx,
-		`SELECT id, nis, nama, role, password_hash, pin_hmac FROM users WHERE id = ?`, id,
-	).Scan(&u.ID, &u.NIS, &u.Nama, &u.Role, &u.PasswordHash, &u.PinHMAC)
+		`SELECT id, nis, nama, role, kelas, sesi, password_hash, pin_hmac FROM users WHERE id = ?`, id,
+	).Scan(&u.ID, &u.NIS, &u.Nama, &u.Role, &u.Kelas, &u.Sesi, &u.PasswordHash, &u.PinHMAC)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -778,11 +779,14 @@ func (s *Store) MarkSessionReady(ctx context.Context, sessionID, userID, nowUnix
 		if cur.Status == StatusMenungguSiap {
 			var durMin int
 			var mulai, selesai int64
-			if err := tx.QueryRow(`SELECT durasi_menit, mulai, selesai FROM exams WHERE id = ?`, cur.ExamID).Scan(&durMin, &mulai, &selesai); err != nil {
+			var settingsJSON string
+			if err := tx.QueryRow(`SELECT durasi_menit, mulai, selesai, settings_json FROM exams WHERE id = ?`, cur.ExamID).Scan(&durMin, &mulai, &selesai, &settingsJSON); err != nil {
 				return err
 			}
-			if nowUnix < mulai || nowUnix > selesai {
-				return OpError{Err: ErrExamNotOpen}
+			var studentSesi int
+			_ = tx.QueryRow(`SELECT sesi FROM users WHERE id = ?`, userID).Scan(&studentSesi)
+			if winErr := CheckExamAccessWindow(mulai, selesai, settingsJSON, studentSesi, nowUnix); winErr != nil {
+				return OpError{Err: winErr}
 			}
 			deadline := nowUnix + int64(durMin)*60
 			if _, err := tx.Exec(

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import { MathContent } from '../components/MathContent';
 import { formatExamWindow } from '../lib/format';
-import type { AntiCheatConfig } from '../types';
+import type { AntiCheatConfig, ExamShift } from '../types';
 import { panelApi, type PanelExam, type PanelQuestion } from './panelApi';
 import { RichTextEditor } from './RichTextEditor';
 
@@ -23,6 +23,13 @@ interface OptionDraft {
   kode: string;
   teks: string; // clean readable text (no HTML tags!)
   imageUrl: string; // optional /media/... image attached to this option
+}
+
+interface ShiftDraft {
+  sesi: number;
+  label: string;
+  mulai: string;
+  selesai: string;
 }
 
 function toDatetimeLocalValue(unixSec: number): string {
@@ -89,6 +96,8 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
   const [exTokenActive, setExTokenActive] = useState(false);
   const [exAturan, setExAturan] = useState('');
   const [exAntiCheat, setExAntiCheat] = useState<AntiCheatConfig>(DEFAULT_ANTICHEAT);
+  const [exShiftsEnabled, setExShiftsEnabled] = useState(false);
+  const [exShifts, setExShifts] = useState<ShiftDraft[]>([]);
   const [savingExam, setSavingExam] = useState(false);
 
   // Question form modal (zero-HTML visual UX!)
@@ -137,6 +146,8 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
       '<p><strong>Petunjuk Ujian:</strong></p><ol><li>Bacalah basmalah sebelum memulai.</li><li>Jawaban tersimpan otomatis ke server sekolah.</li><li>Jangan berpindah perangkat tanpa izin pengawas.</li></ol>',
     );
     setExAntiCheat({ ...DEFAULT_ANTICHEAT });
+    setExShiftsEnabled(false);
+    setExShifts([]);
     setExamModalOpen(true);
   };
 
@@ -150,7 +161,57 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
     setExTokenActive(ex.token_active);
     setExAturan(ex.aturan || '');
     setExAntiCheat(ex.anti_cheat ? { ...ex.anti_cheat } : { ...DEFAULT_ANTICHEAT });
+    const existingShifts = ex.shifts || [];
+    setExShiftsEnabled(existingShifts.length > 0);
+    setExShifts(
+      existingShifts.map((sh) => ({
+        sesi: sh.sesi,
+        label: sh.label || '',
+        mulai: toDatetimeLocalValue(sh.mulai),
+        selesai: toDatetimeLocalValue(sh.selesai),
+      })),
+    );
     setExamModalOpen(true);
+  };
+
+  const generateShiftPreset = (count: number) => {
+    const now = Math.floor(Date.now() / 1000);
+    const baseStart = fromDatetimeLocalValue(exMulai, now);
+    const durSec = Math.max(30, Number(exDurasi) || 90) * 60;
+    const gapSec = 30 * 60; // 30 min gap between shifts
+    const presets: ShiftDraft[] = [];
+    for (let i = 0; i < count; i++) {
+      const sStart = baseStart + i * (durSec + gapSec);
+      const sEnd = sStart + durSec;
+      presets.push({
+        sesi: i + 1,
+        label: i === 0 ? 'Gelombang 1' : i === 1 ? 'Gelombang 2' : `Gelombang ${i + 1}`,
+        mulai: toDatetimeLocalValue(sStart),
+        selesai: toDatetimeLocalValue(sEnd),
+      });
+    }
+    setExShiftsEnabled(true);
+    setExShifts(presets);
+  };
+
+  const addShiftRow = () => {
+    const now = Math.floor(Date.now() / 1000);
+    const durSec = Math.max(30, Number(exDurasi) || 90) * 60;
+    const nextNum = exShifts.length > 0 ? Math.max(...exShifts.map((s) => s.sesi)) + 1 : 1;
+    const prevEnd =
+      exShifts.length > 0
+        ? fromDatetimeLocalValue(exShifts[exShifts.length - 1].selesai, now)
+        : fromDatetimeLocalValue(exMulai, now);
+    const start = exShifts.length > 0 ? prevEnd + 1800 : prevEnd;
+    setExShifts((prev) => [
+      ...prev,
+      {
+        sesi: nextNum,
+        label: '',
+        mulai: toDatetimeLocalValue(start),
+        selesai: toDatetimeLocalValue(start + durSec),
+      },
+    ]);
   };
 
   const handleSaveExam = async (e: FormEvent) => {
@@ -159,6 +220,16 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
     setErrMsg('');
     setMsg('');
     const now = Math.floor(Date.now() / 1000);
+    const parsedShifts: ExamShift[] = exShiftsEnabled
+      ? exShifts
+          .map((sh) => ({
+            sesi: Number(sh.sesi) || 0,
+            label: sh.label.trim(),
+            mulai: fromDatetimeLocalValue(sh.mulai, now),
+            selesai: fromDatetimeLocalValue(sh.selesai, now + 3600),
+          }))
+          .filter((sh) => sh.sesi > 0 && sh.selesai > sh.mulai)
+      : [];
     const payload = {
       judul: exJudul.trim(),
       durasi_menit: Number(exDurasi) || 60,
@@ -168,6 +239,7 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
       token_active: exTokenActive,
       aturan: exAturan,
       anti_cheat: exAntiCheat,
+      shifts: parsedShifts,
     };
     try {
       if (editingExam) {
@@ -405,7 +477,15 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                       <td style={{ fontWeight: 700 }}>{ex.judul}</td>
                       <td>{ex.durasi_menit} mnt</td>
                       <td style={{ fontSize: '0.84rem', color: 'var(--ink-secondary)' }}>
-                        {formatExamWindow(ex.mulai, ex.selesai)}
+                        <div>{formatExamWindow(ex.mulai, ex.selesai)}</div>
+                        {ex.shifts && ex.shifts.length > 0 && (
+                          <span
+                            className="badge badge-accent"
+                            style={{ marginTop: 4, fontSize: '0.72rem' }}
+                          >
+                            {ex.shifts.length} Sesi Fleksibel
+                          </span>
+                        )}
                       </td>
                       <td>
                         {ex.token ? (
@@ -650,6 +730,162 @@ export function ExamsTab({ exams, isAdmin, onRefreshExams }: ExamsTabProps) {
                   allowMath={false}
                   allowTable={false}
                 />
+              </div>
+
+              <div className="preview-box" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
+                  <strong style={{ fontSize: '0.88rem' }}>
+                    Pembagian Sesi / Gelombang (Opsional — Waktu Fleksibel)
+                  </strong>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem', fontWeight: 600 }}>
+                    <input
+                      type="checkbox"
+                      checked={exShiftsEnabled}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setExShiftsEnabled(checked);
+                        if (checked && exShifts.length === 0) {
+                          generateShiftPreset(2);
+                        }
+                      }}
+                    />
+                    Aktifkan
+                  </label>
+                </div>
+
+                {!exShiftsEnabled ? (
+                  <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--ink-muted)' }}>
+                    Jika nonaktif, semua santri mengikuti Jadwal Dibuka – Ditutup di atas. Aktifkan bila ingin membagi jam masuk berbeda untuk Sesi 1, Sesi 2, dst (bisa diubah kapan saja).
+                  </p>
+                ) : (
+                  <>
+                    <div className="toolbar-row" style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => generateShiftPreset(2)}
+                      >
+                        Preset 2 Sesi
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => generateShiftPreset(3)}
+                      >
+                        Preset 3 Sesi
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={addShiftRow}
+                      >
+                        + Tambah Sesi
+                      </button>
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {exShifts.map((sh, idx) => (
+                        <div
+                          key={idx}
+                          style={{
+                            border: '1px solid var(--border)',
+                            borderRadius: 8,
+                            padding: 10,
+                            background: 'var(--bg-sheet)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                          }}
+                        >
+                          <div className="toolbar-row" style={{ justifyContent: 'space-between', gap: 8 }}>
+                            <div className="toolbar-row" style={{ gap: 8, flex: 1 }}>
+                              <strong style={{ fontSize: '0.84rem', whiteSpace: 'nowrap' }}>
+                                Sesi
+                              </strong>
+                              <input
+                                className="input"
+                                type="number"
+                                min={1}
+                                max={20}
+                                style={{ width: 64, minHeight: 34, padding: '4px 8px' }}
+                                value={sh.sesi}
+                                onChange={(e) =>
+                                  setExShifts((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, sesi: Number(e.target.value) || 1 } : item,
+                                    ),
+                                  )
+                                }
+                              />
+                              <input
+                                className="input"
+                                style={{ flex: 1, minWidth: 120, minHeight: 34, padding: '4px 8px', fontSize: '0.84rem' }}
+                                placeholder="Label opsional (mis. Pagi / Siang)"
+                                value={sh.label}
+                                onChange={(e) =>
+                                  setExShifts((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, label: e.target.value } : item,
+                                    ),
+                                  )
+                                }
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() =>
+                                setExShifts((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                            >
+                              Hapus
+                            </button>
+                          </div>
+                          <div className="form-grid-2" style={{ gap: 8 }}>
+                            <div className="field">
+                              <label style={{ fontSize: '0.76rem' }}>Mulai Sesi {sh.sesi}</label>
+                              <input
+                                className="input"
+                                style={{ minHeight: 34, fontSize: '0.84rem' }}
+                                type="datetime-local"
+                                value={sh.mulai}
+                                onChange={(e) =>
+                                  setExShifts((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, mulai: e.target.value } : item,
+                                    ),
+                                  )
+                                }
+                                required
+                              />
+                            </div>
+                            <div className="field">
+                              <label style={{ fontSize: '0.76rem' }}>Selesai Sesi {sh.sesi}</label>
+                              <input
+                                className="input"
+                                style={{ minHeight: 34, fontSize: '0.84rem' }}
+                                type="datetime-local"
+                                value={sh.selesai}
+                                onChange={(e) =>
+                                  setExShifts((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, selesai: e.target.value } : item,
+                                    ),
+                                  )
+                                }
+                                required
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--ink-muted)' }}>
+                      Jam tiap sesi fleksibel dan dapat diubah kapan saja. Santri Sesi 2 otomatis ditolak saat jam Sesi 1; santri berstatus <strong>Bebas</strong> tetap mengikuti jadwal utama ujian.
+                    </p>
+                  </>
+                )}
               </div>
 
               <div className="preview-box" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

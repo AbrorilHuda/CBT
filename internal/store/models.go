@@ -3,7 +3,10 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"sort"
 	"strings"
+	"time"
 )
 
 // ValidRoles, ValidSessionStatuses, ValidQuestionTypes, and ValidKoreksiStatuses enforce
@@ -45,6 +48,8 @@ type User struct {
 	NIS          string         `json:"nis"`
 	Nama         string         `json:"nama"`
 	Role         string         `json:"role"`
+	Kelas        string         `json:"kelas"`
+	Sesi         int            `json:"sesi"`
 	PasswordHash sql.NullString `json:"-"`
 	PinHMAC      sql.NullString `json:"-"`
 }
@@ -162,6 +167,129 @@ func MergeAntiCheatIntoSettings(settingsJSON string, cfg AntiCheatConfig) string
 		return `{"acak_soal":true}`
 	}
 	return string(b)
+}
+
+// ExamShift defines a flexible time window for a specific student shift (Sesi 1, Sesi 2, ...).
+// Shifts are stored inside exams.settings_json under "shifts" so schedules can be adjusted per exam anytime.
+type ExamShift struct {
+	Sesi    int    `json:"sesi"`
+	Label   string `json:"label,omitempty"`
+	Mulai   int64  `json:"mulai"`
+	Selesai int64  `json:"selesai"`
+}
+
+// ParseExamShifts extracts sorted valid shift definitions from exams.settings_json.
+func ParseExamShifts(settingsJSON string) []ExamShift {
+	if strings.TrimSpace(settingsJSON) == "" {
+		return []ExamShift{}
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(settingsJSON), &root); err != nil {
+		return []ExamShift{}
+	}
+	raw, ok := root["shifts"]
+	if !ok || len(raw) == 0 {
+		return []ExamShift{}
+	}
+	var parsed []ExamShift
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return []ExamShift{}
+	}
+	return NormalizeExamShifts(parsed)
+}
+
+// NormalizeExamShifts deduplicates, validates, and sorts shift definitions by sesi ascending.
+func NormalizeExamShifts(shifts []ExamShift) []ExamShift {
+	if len(shifts) == 0 {
+		return []ExamShift{}
+	}
+	seen := make(map[int]ExamShift, len(shifts))
+	for _, sh := range shifts {
+		if sh.Sesi <= 0 || sh.Selesai <= sh.Mulai {
+			continue
+		}
+		sh.Label = strings.TrimSpace(sh.Label)
+		seen[sh.Sesi] = sh
+	}
+	out := make([]ExamShift, 0, len(seen))
+	for _, sh := range seen {
+		out = append(out, sh)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Sesi < out[j].Sesi })
+	return out
+}
+
+// MergeShiftsIntoSettings merges shifts into an exam's settings_json without losing other keys.
+func MergeShiftsIntoSettings(settingsJSON string, shifts []ExamShift) string {
+	root := map[string]any{"acak_soal": true}
+	if strings.TrimSpace(settingsJSON) != "" {
+		_ = json.Unmarshal([]byte(settingsJSON), &root)
+	}
+	norm := NormalizeExamShifts(shifts)
+	if len(norm) == 0 {
+		delete(root, "shifts")
+	} else {
+		root["shifts"] = norm
+	}
+	b, err := json.Marshal(root)
+	if err != nil {
+		return `{"acak_soal":true}`
+	}
+	return string(b)
+}
+
+// FindShiftForStudent returns the shift configured for studentSesi (if any).
+func FindShiftForStudent(settingsJSON string, studentSesi int) (ExamShift, bool) {
+	if studentSesi <= 0 {
+		return ExamShift{}, false
+	}
+	for _, sh := range ParseExamShifts(settingsJSON) {
+		if sh.Sesi == studentSesi {
+			return sh, true
+		}
+	}
+	return ExamShift{}, false
+}
+
+// CheckExamAccessWindow enforces either the student's configured shift window (when exam has shifts
+// and student has a matching sesi > 0) or the exam's general mulai..selesai window.
+func CheckExamAccessWindow(examMulai, examSelesai int64, settingsJSON string, studentSesi int, nowUnix int64) error {
+	if sh, ok := FindShiftForStudent(settingsJSON, studentSesi); ok {
+		if nowUnix < sh.Mulai || nowUnix > sh.Selesai {
+			return &ShiftNotOpenError{Shift: sh, BeforeStart: nowUnix < sh.Mulai}
+		}
+		return nil
+	}
+	if nowUnix < examMulai || nowUnix > examSelesai {
+		return ErrExamNotOpen
+	}
+	return nil
+}
+
+// ShiftNotOpenError carries the exact shift schedule so API clients can display a helpful message.
+type ShiftNotOpenError struct {
+	Shift       ExamShift
+	BeforeStart bool
+}
+
+func (e *ShiftNotOpenError) Error() string {
+	name := fmt.Sprintf("Sesi %d", e.Shift.Sesi)
+	if e.Shift.Label != "" {
+		name = fmt.Sprintf("Sesi %d (%s)", e.Shift.Sesi, e.Shift.Label)
+	}
+	startStr := time.Unix(e.Shift.Mulai, 0).Local().Format("02/01 15:04")
+	endStr := time.Unix(e.Shift.Selesai, 0).Local().Format("15:04")
+	if time.Unix(e.Shift.Mulai, 0).Local().Format("2006-01-02") != time.Unix(e.Shift.Selesai, 0).Local().Format("2006-01-02") {
+		endStr = time.Unix(e.Shift.Selesai, 0).Local().Format("02/01 15:04")
+	}
+	if e.BeforeStart {
+		return fmt.Sprintf("Jadwal ujian Anda adalah %s pukul %s – %s. Belum memasuki waktu sesi Anda.", name, startStr, endStr)
+	}
+	return fmt.Sprintf("Jadwal ujian Anda (%s pukul %s – %s) sudah berakhir. Hubungi pengawas jika perlu pindah sesi.", name, startStr, endStr)
+}
+
+func (e *ShiftNotOpenError) Unwrap() error {
+	return ErrShiftNotOpen
 }
 
 type ExamSession struct {

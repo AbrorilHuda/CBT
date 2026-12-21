@@ -323,6 +323,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		if errors.Is(err, store.ErrShiftNotOpen) {
+			writeErrorCode(w, http.StatusForbidden, "shift_not_open", err.Error())
+			return
+		}
 		s.logger.Error("login failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
@@ -340,10 +344,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	payload := map[string]any{
 		"user": map[string]any{
-			"id":   res.User.ID,
-			"nis":  res.User.NIS,
-			"nama": res.User.Nama,
-			"role": res.User.Role,
+			"id":    res.User.ID,
+			"nis":   res.User.NIS,
+			"nama":  res.User.Nama,
+			"role":  res.User.Role,
+			"kelas": res.User.Kelas,
+			"sesi":  res.User.Sesi,
 		},
 	}
 	if res.ExamID > 0 {
@@ -370,10 +376,12 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	payload := map[string]any{
 		"user": map[string]any{
-			"id":   user.ID,
-			"nis":  user.NIS,
-			"nama": user.Nama,
-			"role": user.Role,
+			"id":    user.ID,
+			"nis":   user.NIS,
+			"nama":  user.Nama,
+			"role":  user.Role,
+			"kelas": user.Kelas,
+			"sesi":  user.Sesi,
 		},
 		"server_time": serverTime,
 	}
@@ -475,6 +483,8 @@ func (s *Server) writeExamError(w http.ResponseWriter, err error, op string, att
 		writeErrorCode(w, http.StatusConflict, "session_not_ready", "sesi belum dimulai: panggil /ready setelah paket soal siap")
 	case errors.Is(err, exam.ErrExamNotOpen):
 		writeErrorCode(w, http.StatusForbidden, "exam_not_open", "ujian belum dibuka atau sudah ditutup")
+	case errors.Is(err, store.ErrShiftNotOpen):
+		writeErrorCode(w, http.StatusForbidden, "shift_not_open", err.Error())
 	case errors.Is(err, exam.ErrAnswerTooLong):
 		writeErrorCode(w, http.StatusBadRequest, "answer_too_long", "panjang jawaban melebihi batas maksimum")
 	case errors.Is(err, exam.ErrInvalidSeq):

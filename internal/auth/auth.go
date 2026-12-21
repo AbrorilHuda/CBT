@@ -189,15 +189,23 @@ func (s *Service) LoginStudent(ctx context.Context, nis, pin, examToken, deviceI
 
 	nowUnix := s.now().Unix()
 	var matchedExam *store.Exam
+	var shiftErr error
 	for i := range exams {
 		e := &exams[i]
 		// Always compare in constant time without short-circuiting the loop.
 		ok := ConstantTimeEqual(strings.ToUpper(e.Token), examToken)
-		if ok && e.TokenActive && nowUnix >= e.Mulai && nowUnix <= e.Selesai {
-			matchedExam = e
+		if ok && e.TokenActive {
+			if winErr := store.CheckExamAccessWindow(e.Mulai, e.Selesai, e.SettingsJSON, user.Sesi, nowUnix); winErr == nil {
+				matchedExam = e
+			} else if errors.Is(winErr, store.ErrShiftNotOpen) {
+				shiftErr = winErr
+			}
 		}
 	}
 	if matchedExam == nil {
+		if shiftErr != nil {
+			return nil, shiftErr
+		}
 		return nil, ErrInvalidCredentials
 	}
 

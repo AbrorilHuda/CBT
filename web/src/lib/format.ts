@@ -56,6 +56,8 @@ export function friendlyErrorMessage(err: unknown): string {
       return `Terlalu banyak percobaan login gagal. Silakan tunggu ${err.retryAfterSeconds ?? 60} detik sebelum mencoba lagi.`;
     case 'exam_not_open':
       return 'Ujian belum dibuka atau waktu jendela ujian sudah berakhir. Hubungi pengawas ruang.';
+    case 'shift_not_open':
+      return err.message || 'Belum memasuki jadwal sesi ujian Anda. Hubungi pengawas ruang.';
     case 'session_not_ready':
       return 'Paket soal belum dikonfirmasi siap. Silakan tekan tombol Mulai Ujian kembali.';
     case 'session_closed':

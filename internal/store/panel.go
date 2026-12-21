@@ -54,11 +54,11 @@ func (s *Store) ListUsers(ctx context.Context, roleFilter, query string) ([]User
 
 	if q := strings.TrimSpace(query); q != "" {
 		like := "%" + q + "%"
-		where = append(where, "(nis LIKE ? OR nama LIKE ?)")
-		args = append(args, like, like)
+		where = append(where, "(nis LIKE ? OR nama LIKE ? OR kelas LIKE ?)")
+		args = append(args, like, like, like)
 	}
 
-	sqlStr := `SELECT id, nis, nama, role, password_hash, pin_hmac FROM users`
+	sqlStr := `SELECT id, nis, nama, role, kelas, sesi, password_hash, pin_hmac FROM users`
 	if len(where) > 0 {
 		sqlStr += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -73,7 +73,7 @@ func (s *Store) ListUsers(ctx context.Context, roleFilter, query string) ([]User
 	out := make([]User, 0)
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.NIS, &u.Nama, &u.Role, &u.PasswordHash, &u.PinHMAC); err != nil {
+		if err := rows.Scan(&u.ID, &u.NIS, &u.Nama, &u.Role, &u.Kelas, &u.Sesi, &u.PasswordHash, &u.PinHMAC); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
@@ -81,9 +81,13 @@ func (s *Store) ListUsers(ctx context.Context, roleFilter, query string) ([]User
 	return out, rows.Err()
 }
 
-func (s *Store) CreateStudent(ctx context.Context, nis, nama, pinHMAC string) (*User, error) {
+func (s *Store) CreateStudent(ctx context.Context, nis, nama, kelas string, sesi int, pinHMAC string) (*User, error) {
 	nis = strings.TrimSpace(nis)
 	nama = strings.TrimSpace(nama)
+	kelas = strings.TrimSpace(kelas)
+	if sesi < 0 {
+		sesi = 0
+	}
 	if nis == "" || nama == "" || pinHMAC == "" {
 		return nil, ErrInvalidInput
 	}
@@ -97,14 +101,14 @@ func (s *Store) CreateStudent(ctx context.Context, nis, nama, pinHMAC string) (*
 			return OpError{Err: ErrConflict}
 		}
 		res, err := tx.Exec(
-			`INSERT INTO users (nis, nama, role, password_hash, pin_hmac) VALUES (?, ?, 'murid', NULL, ?)`,
-			nis, nama, pinHMAC,
+			`INSERT INTO users (nis, nama, role, kelas, sesi, password_hash, pin_hmac) VALUES (?, ?, 'murid', ?, ?, NULL, ?)`,
+			nis, nama, kelas, sesi, pinHMAC,
 		)
 		if err != nil {
 			return err
 		}
 		id, _ := res.LastInsertId()
-		created = User{ID: id, NIS: nis, Nama: nama, Role: "murid"}
+		created = User{ID: id, NIS: nis, Nama: nama, Role: "murid", Kelas: kelas, Sesi: sesi}
 		return nil
 	})
 	if err != nil {
@@ -149,15 +153,19 @@ func (s *Store) CreateStaff(ctx context.Context, nis, nama, role, passwordHash s
 type StudentImportRow struct {
 	NIS     string
 	Nama    string
+	Kelas   string
+	Sesi    int
 	PinHMAC string
 	RawPIN  string
 }
 
 type ImportedStudent struct {
-	ID   int64  `json:"id"`
-	NIS  string `json:"nis"`
-	Nama string `json:"nama"`
-	PIN  string `json:"pin"`
+	ID    int64  `json:"id"`
+	NIS   string `json:"nis"`
+	Nama  string `json:"nama"`
+	Kelas string `json:"kelas"`
+	Sesi  int    `json:"sesi"`
+	PIN   string `json:"pin"`
 }
 
 func (s *Store) ImportStudents(ctx context.Context, items []StudentImportRow) (created []ImportedStudent, skipped []string, err error) {
@@ -167,6 +175,11 @@ func (s *Store) ImportStudents(ctx context.Context, items []StudentImportRow) (c
 		for _, item := range items {
 			nis := strings.TrimSpace(item.NIS)
 			nama := strings.TrimSpace(item.Nama)
+			kelas := strings.TrimSpace(item.Kelas)
+			sesi := item.Sesi
+			if sesi < 0 {
+				sesi = 0
+			}
 			if nis == "" || nama == "" {
 				continue
 			}
@@ -179,18 +192,20 @@ func (s *Store) ImportStudents(ctx context.Context, items []StudentImportRow) (c
 				continue
 			}
 			res, execErr := tx.Exec(
-				`INSERT INTO users (nis, nama, role, password_hash, pin_hmac) VALUES (?, ?, 'murid', NULL, ?)`,
-				nis, nama, item.PinHMAC,
+				`INSERT INTO users (nis, nama, role, kelas, sesi, password_hash, pin_hmac) VALUES (?, ?, 'murid', ?, ?, NULL, ?)`,
+				nis, nama, kelas, sesi, item.PinHMAC,
 			)
 			if execErr != nil {
 				return execErr
 			}
 			id, _ := res.LastInsertId()
 			created = append(created, ImportedStudent{
-				ID:   id,
-				NIS:  nis,
-				Nama: nama,
-				PIN:  item.RawPIN,
+				ID:    id,
+				NIS:   nis,
+				Nama:  nama,
+				Kelas: kelas,
+				Sesi:  sesi,
+				PIN:   item.RawPIN,
 			})
 		}
 		return nil
@@ -201,8 +216,8 @@ func (s *Store) ImportStudents(ctx context.Context, items []StudentImportRow) (c
 func (s *Store) UpdateStudentPinHMAC(ctx context.Context, userID int64, pinHMAC string) (*User, error) {
 	var updated User
 	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
-		err := tx.QueryRow(`SELECT id, nis, nama, role FROM users WHERE id = ? AND role = 'murid'`, userID).
-			Scan(&updated.ID, &updated.NIS, &updated.Nama, &updated.Role)
+		err := tx.QueryRow(`SELECT id, nis, nama, role, kelas, sesi FROM users WHERE id = ? AND role = 'murid'`, userID).
+			Scan(&updated.ID, &updated.NIS, &updated.Nama, &updated.Role, &updated.Kelas, &updated.Sesi)
 		if errors.Is(err, sql.ErrNoRows) {
 			return OpError{Err: ErrNotFound}
 		}
@@ -216,6 +231,99 @@ func (s *Store) UpdateStudentPinHMAC(ctx context.Context, userID int64, pinHMAC 
 		return nil, err
 	}
 	return &updated, nil
+}
+
+// UpdateStudentMeta updates a student's nama (if non-empty), kelas, and sesi.
+func (s *Store) UpdateStudentMeta(ctx context.Context, userID int64, nama, kelas string, sesi int) (*User, error) {
+	if sesi < 0 {
+		sesi = 0
+	}
+	nama = strings.TrimSpace(nama)
+	kelas = strings.TrimSpace(kelas)
+	var updated User
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRow(`SELECT id, nis, nama, role, kelas, sesi FROM users WHERE id = ? AND role = 'murid'`, userID).
+			Scan(&updated.ID, &updated.NIS, &updated.Nama, &updated.Role, &updated.Kelas, &updated.Sesi)
+		if errors.Is(err, sql.ErrNoRows) {
+			return OpError{Err: ErrNotFound}
+		}
+		if err != nil {
+			return err
+		}
+		if nama != "" {
+			updated.Nama = nama
+		}
+		updated.Kelas = kelas
+		updated.Sesi = sesi
+		_, err = tx.Exec(`UPDATE users SET nama = ?, kelas = ?, sesi = ? WHERE id = ?`, updated.Nama, updated.Kelas, updated.Sesi, userID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &updated, nil
+}
+
+// BulkAssignStudentShifts either auto-splits students evenly across numShifts (1..numShifts)
+// when numShifts > 0, or assigns explicitSesi (0 = bebas, >=1 = Sesi N) to the given userIDs (or all students if empty).
+func (s *Store) BulkAssignStudentShifts(ctx context.Context, userIDs []int64, numShifts int, explicitSesi int) (int, error) {
+	if numShifts < 0 || numShifts > 20 || explicitSesi < 0 || explicitSesi > 20 {
+		return 0, ErrInvalidInput
+	}
+	updatedCount := 0
+	err := s.writer.Enqueue(ctx, func(tx *sql.Tx) error {
+		var ids []int64
+		if len(userIDs) > 0 {
+			ids = userIDs
+		} else {
+			rows, qErr := tx.Query(`SELECT id FROM users WHERE role = 'murid' ORDER BY nis ASC, id ASC`)
+			if qErr != nil {
+				return qErr
+			}
+			for rows.Next() {
+				var id int64
+				if sErr := rows.Scan(&id); sErr != nil {
+					rows.Close()
+					return sErr
+				}
+				ids = append(ids, id)
+			}
+			rows.Close()
+			if rErr := rows.Err(); rErr != nil {
+				return rErr
+			}
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		if numShifts > 0 {
+			// Contiguous even chunks: e.g. 100 students / 2 -> 1..50 = Sesi 1, 51..100 = Sesi 2
+			total := len(ids)
+			for idx, id := range ids {
+				sesi := (idx*numShifts)/total + 1
+				if sesi > numShifts {
+					sesi = numShifts
+				}
+				res, eErr := tx.Exec(`UPDATE users SET sesi = ? WHERE id = ? AND role = 'murid'`, sesi, id)
+				if eErr != nil {
+					return eErr
+				}
+				n, _ := res.RowsAffected()
+				updatedCount += int(n)
+			}
+			return nil
+		}
+		for _, id := range ids {
+			res, eErr := tx.Exec(`UPDATE users SET sesi = ? WHERE id = ? AND role = 'murid'`, explicitSesi, id)
+			if eErr != nil {
+				return eErr
+			}
+			n, _ := res.RowsAffected()
+			updatedCount += int(n)
+		}
+		return nil
+	})
+	return updatedCount, err
 }
 
 func (s *Store) DeleteUser(ctx context.Context, userID int64) error {
@@ -248,6 +356,7 @@ type PanelExamSummary struct {
 	TokenActive          bool            `json:"token_active"`
 	Aturan               string          `json:"aturan"`
 	AntiCheat            AntiCheatConfig `json:"anti_cheat"`
+	Shifts               []ExamShift     `json:"shifts"`
 	QuestionCount        int64           `json:"question_count"`
 	EssayCount           int64           `json:"essay_count"`
 	WaitingSessions      int64           `json:"waiting_sessions"`
@@ -288,6 +397,7 @@ func (s *Store) ListPanelExams(ctx context.Context) ([]PanelExamSummary, error) 
 		}
 		item.TokenActive = tokActive != 0
 		item.AntiCheat = ParseAntiCheatConfig(settingsJSON)
+		item.Shifts = ParseExamShifts(settingsJSON)
 		out = append(out, item)
 	}
 	return out, rows.Err()
@@ -473,6 +583,8 @@ type MonitorRow struct {
 	UserID           int64    `json:"user_id"`
 	NIS              string   `json:"nis"`
 	Nama             string   `json:"nama"`
+	Kelas            string   `json:"kelas"`
+	Sesi             int      `json:"sesi"`
 	SessionID        *int64   `json:"session_id,omitempty"`
 	Status           string   `json:"status"` // belum_mulai | menunggu_siap | berjalan | selesai | menunggu_koreksi
 	AnsweredCount    int      `json:"answered_count"`
@@ -497,7 +609,7 @@ func (s *Store) ListExamMonitor(ctx context.Context, examID, activeWindowSec, no
 	}
 
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT u.id, u.nis, u.nama,
+		SELECT u.id, u.nis, u.nama, u.kelas, u.sesi,
 		       es.id, es.status, es.deadline_at, es.skor,
 		       COALESCE(es.violation_count, 0), COALESCE(es.locked_reason, ''),
 		       COALESCE((SELECT COUNT(*) FROM answers a WHERE a.session_id = es.id AND TRIM(a.jawaban) != ''), 0) AS ans_cnt,
@@ -512,7 +624,7 @@ func (s *Store) ListExamMonitor(ctx context.Context, examID, activeWindowSec, no
 			ORDER BY a2.last_seen DESC LIMIT 1
 		)
 		WHERE u.role = 'murid'
-		ORDER BY CASE WHEN COALESCE(es.locked_reason, '') != '' THEN 0 WHEN es.id IS NOT NULL OR au.token_hash IS NOT NULL THEN 1 ELSE 2 END ASC, u.nis ASC
+		ORDER BY CASE WHEN COALESCE(es.locked_reason, '') != '' THEN 0 WHEN es.id IS NOT NULL OR au.token_hash IS NOT NULL THEN 1 ELSE 2 END ASC, u.sesi ASC, u.nis ASC
 	`, examID, examID)
 	if err != nil {
 		return nil, err
@@ -532,7 +644,7 @@ func (s *Store) ListExamMonitor(ctx context.Context, examID, activeWindowSec, no
 			dbLastSeen sql.NullInt64
 		)
 		if err := rows.Scan(
-			&r.UserID, &r.NIS, &r.Nama,
+			&r.UserID, &r.NIS, &r.Nama, &r.Kelas, &r.Sesi,
 			&sessID, &status, &deadline, &skor,
 			&r.ActiveStrikes, &r.LockedReason,
 			&r.AnsweredCount, &r.ViolationCount, &r.LastViolationAt,
@@ -871,6 +983,8 @@ type ExamResultRow struct {
 	UserID         int64    `json:"user_id"`
 	NIS            string   `json:"nis"`
 	Nama           string   `json:"nama"`
+	Kelas          string   `json:"kelas"`
+	Sesi           int      `json:"sesi"`
 	Status         string   `json:"status"`
 	AnsweredCount  int      `json:"answered_count"`
 	TotalQuestions int      `json:"total_questions"`
@@ -885,13 +999,13 @@ func (s *Store) ListExamResults(ctx context.Context, examID int64) ([]ExamResult
 		return nil, err
 	}
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT es.id, u.id, u.nis, u.nama, es.status,
+		SELECT es.id, u.id, u.nis, u.nama, u.kelas, u.sesi, es.status,
 		       COALESCE((SELECT COUNT(*) FROM answers a WHERE a.session_id = es.id AND TRIM(a.jawaban) != ''), 0) AS ans_cnt,
 		       es.skor, es.started_at, es.deadline_at
 		FROM exam_sessions es
 		JOIN users u ON u.id = es.user_id
 		WHERE es.exam_id = ?
-		ORDER BY u.nis ASC
+		ORDER BY u.sesi ASC, u.nis ASC
 	`, examID)
 	if err != nil {
 		return nil, err
@@ -903,7 +1017,7 @@ func (s *Store) ListExamResults(ctx context.Context, examID int64) ([]ExamResult
 		var r ExamResultRow
 		var skor sql.NullFloat64
 		var started, deadline sql.NullInt64
-		if err := rows.Scan(&r.SessionID, &r.UserID, &r.NIS, &r.Nama, &r.Status, &r.AnsweredCount, &skor, &started, &deadline); err != nil {
+		if err := rows.Scan(&r.SessionID, &r.UserID, &r.NIS, &r.Nama, &r.Kelas, &r.Sesi, &r.Status, &r.AnsweredCount, &skor, &started, &deadline); err != nil {
 			return nil, err
 		}
 		r.TotalQuestions = totalQ

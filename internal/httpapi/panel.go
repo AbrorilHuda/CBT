@@ -44,7 +44,9 @@ func (s *Server) registerPanelRoutes() {
 	// Student & PIN management (admin & proktor; staff creation & deletion are admin only)
 	s.mux.Handle("GET /api/panel/users", proktor("panel_users_list", s.handlePanelListUsers))
 	s.mux.Handle("POST /api/panel/users", proktor("panel_users_create", s.handlePanelCreateUser))
+	s.mux.Handle("PUT /api/panel/users/{id}", proktor("panel_users_update", s.handlePanelUpdateStudent))
 	s.mux.Handle("POST /api/panel/users/import", proktor("panel_users_import", s.handlePanelImportStudents))
+	s.mux.Handle("POST /api/panel/users/assign-shifts", proktor("panel_users_assign_shifts", s.handlePanelAssignShifts))
 	s.mux.Handle("POST /api/panel/users/{id}/reset-pin", proktor("panel_users_reset_pin", s.handlePanelResetStudentPIN))
 	s.mux.Handle("DELETE /api/panel/users/{id}", adminOnly("panel_users_delete", s.handlePanelDeleteUser))
 
@@ -119,6 +121,8 @@ type panelCreateUserReq struct {
 	NIS      string `json:"nis"`
 	Nama     string `json:"nama"`
 	Role     string `json:"role"`
+	Kelas    string `json:"kelas"`
+	Sesi     int    `json:"sesi"`
 	Password string `json:"password"`
 }
 
@@ -147,7 +151,7 @@ func (s *Server) handlePanelCreateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		pinHMAC := s.authSvc.ComputePinHMAC(rawPIN)
-		user, err := s.store.CreateStudent(r.Context(), req.NIS, req.Nama, pinHMAC)
+		user, err := s.store.CreateStudent(r.Context(), req.NIS, req.Nama, req.Kelas, req.Sesi, pinHMAC)
 		if err != nil {
 			if errors.Is(err, store.ErrConflict) {
 				writeErrorCode(w, http.StatusConflict, "duplicate_nis", "NIS sudah terdaftar")
@@ -193,8 +197,10 @@ func (s *Server) handlePanelCreateUser(w http.ResponseWriter, r *http.Request) {
 
 type panelImportStudentsReq struct {
 	Students []struct {
-		NIS  string `json:"nis"`
-		Nama string `json:"nama"`
+		NIS   string `json:"nis"`
+		Nama  string `json:"nama"`
+		Kelas string `json:"kelas"`
+		Sesi  int    `json:"sesi"`
 	} `json:"students"`
 }
 
@@ -228,6 +234,8 @@ func (s *Server) handlePanelImportStudents(w http.ResponseWriter, r *http.Reques
 		rows = append(rows, store.StudentImportRow{
 			NIS:     nis,
 			Nama:    nama,
+			Kelas:   strings.TrimSpace(st.Kelas),
+			Sesi:    st.Sesi,
 			RawPIN:  pin,
 			PinHMAC: s.authSvc.ComputePinHMAC(pin),
 		})
@@ -276,6 +284,61 @@ func (s *Server) handlePanelResetStudentPIN(w http.ResponseWriter, r *http.Reque
 		"user": user,
 		"pin":  rawPIN,
 	})
+}
+
+type panelUpdateStudentReq struct {
+	Nama  string `json:"nama"`
+	Kelas string `json:"kelas"`
+	Sesi  int    `json:"sesi"`
+}
+
+func (s *Server) handlePanelUpdateStudent(w http.ResponseWriter, r *http.Request) {
+	userID, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	var req panelUpdateStudentReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	user, err := s.store.UpdateStudentMeta(r.Context(), userID, req.Nama, req.Kelas, req.Sesi)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "murid tidak ditemukan")
+			return
+		}
+		s.logger.Error("update student meta failed", "user_id", userID, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": user})
+}
+
+type panelAssignShiftsReq struct {
+	UserIDs   []int64 `json:"user_ids"`
+	NumShifts int     `json:"num_shifts"` // > 0: auto split evenly into Sesi 1..N
+	Sesi      int     `json:"sesi"`       // used when NumShifts == 0 (0 = bebas, >=1 = Sesi N)
+}
+
+func (s *Server) handlePanelAssignShifts(w http.ResponseWriter, r *http.Request) {
+	var req panelAssignShiftsReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	updated, err := s.store.BulkAssignStudentShifts(r.Context(), req.UserIDs, req.NumShifts, req.Sesi)
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidInput) {
+			writeError(w, http.StatusBadRequest, "parameter pembagian sesi tidak valid (1..20)")
+			return
+		}
+		s.logger.Error("assign shifts failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"updated_count": updated})
 }
 
 func (s *Server) handlePanelDeleteUser(w http.ResponseWriter, r *http.Request) {
@@ -329,6 +392,7 @@ type panelExamReq struct {
 	TokenActive bool                   `json:"token_active"`
 	Aturan      string                 `json:"aturan"`
 	AntiCheat   *store.AntiCheatConfig `json:"anti_cheat"`
+	Shifts      *[]store.ExamShift     `json:"shifts"`
 }
 
 func (s *Server) handlePanelCreateExam(w http.ResponseWriter, r *http.Request) {
@@ -364,6 +428,9 @@ func (s *Server) handlePanelCreateExam(w http.ResponseWriter, r *http.Request) {
 		ac = *req.AntiCheat
 	}
 	settingsJSON := store.MergeAntiCheatIntoSettings("", ac)
+	if req.Shifts != nil {
+		settingsJSON = store.MergeShiftsIntoSettings(settingsJSON, *req.Shifts)
+	}
 	ex, err := s.store.CreateExam(r.Context(), store.Exam{
 		Judul:        req.Judul,
 		DurasiMenit:  req.DurasiMenit,
@@ -393,6 +460,7 @@ func (s *Server) handlePanelCreateExam(w http.ResponseWriter, r *http.Request) {
 		"token_active": ex.TokenActive,
 		"aturan":       ex.Aturan,
 		"anti_cheat":   store.ParseAntiCheatConfig(ex.SettingsJSON),
+		"shifts":       store.ParseExamShifts(ex.SettingsJSON),
 	})
 }
 
@@ -425,6 +493,9 @@ func (s *Server) handlePanelUpdateExam(w http.ResponseWriter, r *http.Request) {
 	settingsJSON := cur.SettingsJSON
 	if req.AntiCheat != nil {
 		settingsJSON = store.MergeAntiCheatIntoSettings(cur.SettingsJSON, *req.AntiCheat)
+	}
+	if req.Shifts != nil {
+		settingsJSON = store.MergeShiftsIntoSettings(settingsJSON, *req.Shifts)
 	}
 	ex, err := s.store.UpdateExam(r.Context(), store.Exam{
 		ID:           examID,
@@ -461,6 +532,7 @@ func (s *Server) handlePanelUpdateExam(w http.ResponseWriter, r *http.Request) {
 		"token_active": ex.TokenActive,
 		"aturan":       ex.Aturan,
 		"anti_cheat":   store.ParseAntiCheatConfig(ex.SettingsJSON),
+		"shifts":       store.ParseExamShifts(ex.SettingsJSON),
 	})
 }
 
@@ -518,6 +590,7 @@ func (s *Server) handlePanelExamMonitor(w http.ResponseWriter, r *http.Request) 
 			"token":        ex.Token,
 			"token_active": ex.TokenActive,
 			"anti_cheat":   store.ParseAntiCheatConfig(ex.SettingsJSON),
+			"shifts":       store.ParseExamShifts(ex.SettingsJSON),
 		},
 		"participants": rows,
 		"server_time":  nowUnix,
@@ -912,7 +985,7 @@ func (s *Server) handlePanelExamResultsCSV(w http.ResponseWriter, r *http.Reques
 	// UTF-8 BOM so Microsoft Excel opens Indonesian characters cleanly
 	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
 	cw := csv.NewWriter(w)
-	_ = cw.Write([]string{"NIS", "Nama", "Status", "Terjawab", "Total Soal", "Skor", "Waktu Mulai"})
+	_ = cw.Write([]string{"NIS", "Nama", "Kelas", "Sesi", "Status", "Terjawab", "Total Soal", "Skor", "Waktu Mulai"})
 	for _, row := range results {
 		skorStr := ""
 		if row.Skor != nil {
@@ -922,9 +995,15 @@ func (s *Server) handlePanelExamResultsCSV(w http.ResponseWriter, r *http.Reques
 		if row.StartedAt != nil && *row.StartedAt > 0 {
 			startStr = time.Unix(*row.StartedAt, 0).Format("2006-01-02 15:04:05")
 		}
+		sesiStr := ""
+		if row.Sesi > 0 {
+			sesiStr = fmt.Sprintf("Sesi %d", row.Sesi)
+		}
 		_ = cw.Write([]string{
 			row.NIS,
 			row.Nama,
+			row.Kelas,
+			sesiStr,
 			row.Status,
 			strconv.Itoa(row.AnsweredCount),
 			strconv.Itoa(row.TotalQuestions),

@@ -271,8 +271,12 @@ func (s *Service) StartExam(ctx context.Context, examID, userID int64) (*StartRe
 
 	nowUnix := s.now().Unix()
 	if sess == nil {
-		if nowUnix < ex.Mulai || nowUnix > ex.Selesai {
-			return nil, ErrExamNotOpen
+		var studentSesi int
+		if u, uErr := s.store.GetUserByID(ctx, userID); uErr == nil && u != nil {
+			studentSesi = u.Sesi
+		}
+		if winErr := store.CheckExamAccessWindow(ex.Mulai, ex.Selesai, ex.SettingsJSON, studentSesi, nowUnix); winErr != nil {
+			return nil, mapStoreErr(winErr)
 		}
 		order, err := ShuffleQuestions(bundle.questions)
 		if err != nil {
@@ -386,6 +390,8 @@ func mapStoreErr(err error) error {
 		return ErrSessionNotReady
 	case errors.Is(err, store.ErrExamNotOpen):
 		return ErrExamNotOpen
+	case errors.Is(err, store.ErrShiftNotOpen):
+		return err
 	case errors.Is(err, store.ErrAnswerTooLong):
 		return ErrAnswerTooLong
 	case errors.Is(err, store.ErrInvalidSeq):

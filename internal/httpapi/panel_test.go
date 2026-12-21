@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
@@ -254,7 +255,7 @@ func TestPanelEndToEnd_UsersExamsQuestionsMediaGradingAndExport(t *testing.T) {
 	reqCSV := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/panel/exams/%d/results.csv", exOut.ID), nil)
 	reqCSV.AddCookie(adminCookie)
 	env.handler.ServeHTTP(recCSV, reqCSV)
-	if recCSV.Code != http.StatusOK || !strings.Contains(recCSV.Body.String(), "SANTRI01,Ahmad Fauzi,selesai,2,2,95.00") {
+	if recCSV.Code != http.StatusOK || !strings.Contains(recCSV.Body.String(), "SANTRI01,Ahmad Fauzi,,,selesai,2,2,95.00") {
 		t.Fatalf("unexpected CSV export: %d %q", recCSV.Code, recCSV.Body.String())
 	}
 }
@@ -547,5 +548,126 @@ func TestAntiCheatViolationsLockAndProktorUnlock(t *testing.T) {
 	env.handler.ServeHTTP(recAns2, reqAns2)
 	if recAns2.Code != http.StatusOK {
 		t.Fatalf("expected 200 saving answer after proktor unlock, got %d %s", recAns2.Code, recAns2.Body.String())
+	}
+}
+
+func TestFlexibleStudentShiftsEnforcementAndBulkAssign(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	// Create 4 students with known PINs
+	s1PIN := "AAAA2222"
+	s2PIN := "BBBB3333"
+	s3PIN := "CCCC4444"
+	s4PIN := "DDDD5555"
+	st1, err := env.st.CreateStudent(ctx, "SHF01", "Santri Satu", "IX-A", 0, env.authSvc.ComputePinHMAC(s1PIN))
+	if err != nil {
+		t.Fatalf("create st1: %v", err)
+	}
+	st2, err := env.st.CreateStudent(ctx, "SHF02", "Santri Dua", "IX-A", 0, env.authSvc.ComputePinHMAC(s2PIN))
+	if err != nil {
+		t.Fatalf("create st2: %v", err)
+	}
+	st3, err := env.st.CreateStudent(ctx, "SHF03", "Santri Tiga", "IX-B", 0, env.authSvc.ComputePinHMAC(s3PIN))
+	if err != nil {
+		t.Fatalf("create st3: %v", err)
+	}
+	st4, err := env.st.CreateStudent(ctx, "SHF04", "Santri Empat", "IX-B", 0, env.authSvc.ComputePinHMAC(s4PIN))
+	if err != nil {
+		t.Fatalf("create st4: %v", err)
+	}
+
+	adminCookie := env.loginAdmin(t)
+
+	// 1. Bulk auto-split those 4 students evenly into 2 shifts (Sesi 1 & Sesi 2)
+	assignBody := fmt.Sprintf(`{"user_ids":[%d,%d,%d,%d],"num_shifts":2}`, st1.ID, st2.ID, st3.ID, st4.ID)
+	recAssign := httptest.NewRecorder()
+	reqAssign := httptest.NewRequest(http.MethodPost, "/api/panel/users/assign-shifts", strings.NewReader(assignBody))
+	reqAssign.AddCookie(adminCookie)
+	reqAssign.Header.Set("X-CAT-Client", "panel-test")
+	env.handler.ServeHTTP(recAssign, reqAssign)
+	if recAssign.Code != http.StatusOK {
+		t.Fatalf("assign shifts failed: %d %s", recAssign.Code, recAssign.Body.String())
+	}
+
+	u1, _ := env.st.GetUserByID(ctx, st1.ID)
+	u3, _ := env.st.GetUserByID(ctx, st3.ID)
+	if u1.Sesi != 1 || u3.Sesi != 2 {
+		t.Fatalf("expected SHF01=Sesi 1 and SHF03=Sesi 2, got %d and %d", u1.Sesi, u3.Sesi)
+	}
+
+	// 2. Create exam with Sesi 1 open NOW and Sesi 2 scheduled 2 hours in the future
+	now := time.Now().Unix()
+	createExamBody := fmt.Sprintf(`{
+		"judul":"Ujian Multi Sesi",
+		"durasi_menit":60,
+		"mulai":%d,
+		"selesai":%d,
+		"token":"SHFT99",
+		"token_active":true,
+		"shifts":[
+			{"sesi":1,"label":"Pagi","mulai":%d,"selesai":%d},
+			{"sesi":2,"label":"Siang","mulai":%d,"selesai":%d}
+		]
+	}`, now-300, now+14400, now-300, now+3600, now+7200, now+10800)
+	recEx := httptest.NewRecorder()
+	reqEx := httptest.NewRequest(http.MethodPost, "/api/panel/exams", strings.NewReader(createExamBody))
+	reqEx.AddCookie(adminCookie)
+	reqEx.Header.Set("X-CAT-Client", "panel-test")
+	env.handler.ServeHTTP(recEx, reqEx)
+	if recEx.Code != http.StatusCreated {
+		t.Fatalf("create exam with shifts failed: %d %s", recEx.Code, recEx.Body.String())
+	}
+	var exResp struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(recEx.Body.Bytes(), &exResp)
+
+	// 3. Sesi 1 student CAN login now
+	recL1 := httptest.NewRecorder()
+	reqL1 := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(fmt.Sprintf(`{"nis":"SHF01","pin":"%s","token_ujian":"SHFT99","device_id":"dev-s1"}`, s1PIN)))
+	env.handler.ServeHTTP(recL1, reqL1)
+	if recL1.Code != http.StatusOK {
+		t.Fatalf("expected Sesi 1 student to login cleanly, got %d %s", recL1.Code, recL1.Body.String())
+	}
+
+	// 4. Sesi 2 student is REJECTED with 403 shift_not_open
+	recL2 := httptest.NewRecorder()
+	reqL2 := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(fmt.Sprintf(`{"nis":"SHF03","pin":"%s","token_ujian":"SHFT99","device_id":"dev-s2"}`, s3PIN)))
+	env.handler.ServeHTTP(recL2, reqL2)
+	if recL2.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 shift_not_open for Sesi 2 student during Sesi 1, got %d %s", recL2.Code, recL2.Body.String())
+	}
+	if !strings.Contains(recL2.Body.String(), "shift_not_open") {
+		t.Fatalf("expected shift_not_open error code, got %s", recL2.Body.String())
+	}
+
+	// 5. Flexible time update: admin moves Sesi 2 window to NOW -> Sesi 2 student immediately succeeds!
+	updExamBody := fmt.Sprintf(`{
+		"judul":"Ujian Multi Sesi",
+		"durasi_menit":60,
+		"mulai":%d,
+		"selesai":%d,
+		"token":"SHFT99",
+		"token_active":true,
+		"shifts":[
+			{"sesi":1,"label":"Pagi","mulai":%d,"selesai":%d},
+			{"sesi":2,"label":"Siang Dimajukan","mulai":%d,"selesai":%d}
+		]
+	}`, now-300, now+14400, now-300, now+3600, now-60, now+3600)
+	recUpd := httptest.NewRecorder()
+	reqUpd := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/panel/exams/%d", exResp.ID), strings.NewReader(updExamBody))
+	reqUpd.AddCookie(adminCookie)
+	reqUpd.Header.Set("X-CAT-Client", "panel-test")
+	env.handler.ServeHTTP(recUpd, reqUpd)
+	if recUpd.Code != http.StatusOK {
+		t.Fatalf("update exam shifts failed: %d %s", recUpd.Code, recUpd.Body.String())
+	}
+
+	recL2Again := httptest.NewRecorder()
+	reqL2Again := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(fmt.Sprintf(`{"nis":"SHF03","pin":"%s","token_ujian":"SHFT99","device_id":"dev-s2"}`, s3PIN)))
+	env.handler.ServeHTTP(recL2Again, reqL2Again)
+	if recL2Again.Code != http.StatusOK {
+		t.Fatalf("expected Sesi 2 student to login after flexible schedule update, got %d %s", recL2Again.Code, recL2Again.Body.String())
 	}
 }

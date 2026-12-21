@@ -1,5 +1,5 @@
 import { ApiError } from '../lib/api';
-import type { AntiCheatConfig, MeResponse, UserSummary } from '../types';
+import type { AntiCheatConfig, ExamShift, MeResponse, UserSummary } from '../types';
 
 const CSRF_HEADER = { 'X-CAT-Client': 'cat-panel-web' };
 
@@ -82,6 +82,7 @@ export interface PanelExam {
   token_active: boolean;
   aturan: string;
   anti_cheat?: AntiCheatConfig;
+  shifts?: ExamShift[];
   question_count: number;
   essay_count: number;
   waiting_sessions: number;
@@ -106,6 +107,8 @@ export interface MonitorParticipant {
   user_id: number;
   nis: string;
   nama: string;
+  kelas?: string;
+  sesi?: number;
   session_id?: number;
   status: string;
   answered_count: number;
@@ -141,6 +144,7 @@ export interface MonitorResponse {
     durasi_menit: number;
     token: string;
     token_active: boolean;
+    shifts?: ExamShift[];
   };
   participants: MonitorParticipant[];
   server_time: number;
@@ -150,6 +154,8 @@ export interface StudentCardPIN {
   id: number;
   nis: string;
   nama: string;
+  kelas?: string;
+  sesi?: number;
   pin: string;
 }
 
@@ -215,12 +221,24 @@ export const panelApi = {
     const qs = params.toString();
     return panelFetch<{ users: UserSummary[] }>(`/api/panel/users${qs ? `?${qs}` : ''}`);
   },
-  createUser: (payload: { nis: string; nama: string; role: string; password?: string }) =>
+  createUser: (payload: {
+    nis: string;
+    nama: string;
+    role: string;
+    kelas?: string;
+    sesi?: number;
+    password?: string;
+  }) =>
     panelFetch<{ user: UserSummary; pin?: string }>('/api/panel/users', {
       method: 'POST',
       body: payload,
     }),
-  importStudents: (students: { nis: string; nama: string }[]) =>
+  updateStudent: (userId: number, payload: { nama?: string; kelas: string; sesi: number }) =>
+    panelFetch<{ user: UserSummary }>(`/api/panel/users/${userId}`, {
+      method: 'PUT',
+      body: payload,
+    }),
+  importStudents: (students: { nis: string; nama: string; kelas?: string; sesi?: number }[]) =>
     panelFetch<{
       created: StudentCardPIN[];
       skipped: string[];
@@ -229,6 +247,11 @@ export const panelApi = {
     }>('/api/panel/users/import', {
       method: 'POST',
       body: { students },
+    }),
+  assignShifts: (payload: { user_ids?: number[]; num_shifts: number; sesi: number }) =>
+    panelFetch<{ updated_count: number }>('/api/panel/users/assign-shifts', {
+      method: 'POST',
+      body: payload,
     }),
   resetStudentPin: (userId: number) =>
     panelFetch<{ user: UserSummary; pin: string }>(`/api/panel/users/${userId}/reset-pin`, {
@@ -247,6 +270,7 @@ export const panelApi = {
     token_active: boolean;
     aturan: string;
     anti_cheat?: AntiCheatConfig;
+    shifts?: ExamShift[];
   }) => panelFetch<PanelExam>('/api/panel/exams', { method: 'POST', body: payload }),
   updateExam: (
     examId: number,
@@ -259,6 +283,7 @@ export const panelApi = {
       token_active: boolean;
       aturan: string;
       anti_cheat?: AntiCheatConfig;
+      shifts?: ExamShift[];
     },
   ) => panelFetch<PanelExam>(`/api/panel/exams/${examId}`, { method: 'PUT', body: payload }),
   deleteExam: (examId: number, force = false) =>

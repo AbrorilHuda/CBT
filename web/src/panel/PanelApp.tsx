@@ -223,7 +223,7 @@ export function PanelApp() {
         )}
 
         {activeTab === 'users' && (
-          <UsersTab currentUser={user} onRefreshOverview={loadWorkspaceData} />
+          <UsersTab currentUser={user} exams={exams} onRefreshOverview={loadWorkspaceData} />
         )}
 
         {activeTab === 'grading' && (

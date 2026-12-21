@@ -156,7 +156,11 @@ export function InstructionView({
             <img src="/logo.png" alt="Logo Ainul Huda" className="brand-logo-topbar" />
             <div className="student-identity">
               <span className="student-name">{user.nama}</span>
-              <span className="student-nis">CAT Ainul Huda • NIS: {user.nis}</span>
+              <span className="student-nis">
+                CAT Ainul Huda • NIS: {user.nis}
+                {user.sesi && user.sesi > 0 ? ` • Sesi ${user.sesi}` : ''}
+                {user.kelas ? ` • ${user.kelas}` : ''}
+              </span>
             </div>
           </div>
           <button

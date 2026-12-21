@@ -88,6 +88,7 @@ export function MonitorTab({
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('joined');
+  const [sesiFilter, setSesiFilter] = useState('all');
   const [msg, setMsg] = useState('');
   const [liveAlerts, setLiveAlerts] = useState<LiveViolationAlert[]>([]);
   const [busyAction, setBusyAction] = useState<string>('');
@@ -329,7 +330,15 @@ export function MonitorTab({
     },
   );
 
+  const availableSessions = Array.from(
+    new Set(allParticipants.map((p) => p.sesi || 0).filter((n) => n > 0)),
+  ).sort((a, b) => a - b);
+
   const filtered = allParticipants.filter((p) => {
+    if (sesiFilter !== 'all') {
+      if (sesiFilter === '0' && (p.sesi || 0) !== 0) return false;
+      if (sesiFilter !== '0' && String(p.sesi || 0) !== sesiFilter) return false;
+    }
     if (statusFilter === 'joined' && !isJoinedExam(p)) return false;
     if (statusFilter === 'online' && !p.online) return false;
     if (statusFilter === 'locked' && !p.locked) return false;
@@ -346,7 +355,11 @@ export function MonitorTab({
     }
     if (search.trim()) {
       const q = search.trim().toLowerCase();
-      if (!p.nis.toLowerCase().includes(q) && !p.nama.toLowerCase().includes(q)) {
+      if (
+        !p.nis.toLowerCase().includes(q) &&
+        !p.nama.toLowerCase().includes(q) &&
+        !(p.kelas || '').toLowerCase().includes(q)
+      ) {
         return false;
       }
     }
@@ -522,6 +535,43 @@ export function MonitorTab({
                     {monitor.exam.token_active ? 'Pintu Terbuka' : 'Pintu Tertutup'}
                   </span>
                 </div>
+                {monitor.exam.shifts && monitor.exam.shifts.length > 0 && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                      marginTop: 8,
+                    }}
+                  >
+                    {monitor.exam.shifts.map((sh) => {
+                      const sStr = new Date(sh.mulai * 1000).toLocaleTimeString('id-ID', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        hour12: false,
+                      });
+                      const eStr = new Date(sh.selesai * 1000).toLocaleTimeString('id-ID', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        hour12: false,
+                      });
+                      return (
+                        <button
+                          key={sh.sesi}
+                          type="button"
+                          className={`badge ${sesiFilter === String(sh.sesi) ? 'badge-accent' : ''}`}
+                          onClick={() =>
+                            setSesiFilter((cur) => (cur === String(sh.sesi) ? 'all' : String(sh.sesi)))
+                          }
+                          title="Klik untuk memfilter tabel khusus sesi ini"
+                        >
+                          Sesi {sh.sesi}
+                          {sh.label ? ` (${sh.label})` : ''}: {sStr}–{eStr}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               <div className="toolbar-row">
@@ -697,6 +747,24 @@ export function MonitorTab({
               <option value="belum_mulai">Belum Mulai</option>
               <option value="all">Semua Santri Terdaftar ({allParticipants.length})</option>
             </select>
+            {availableSessions.length > 0 && (
+              <select
+                className="select-input"
+                style={{ minHeight: 40 }}
+                value={sesiFilter}
+                onChange={(e) => setSesiFilter(e.target.value)}
+              >
+                <option value="all">Semua Sesi</option>
+                {availableSessions.map((s) => (
+                  <option key={s} value={String(s)}>
+                    Sesi {s} ({allParticipants.filter((p) => (p.sesi || 0) === s).length})
+                  </option>
+                ))}
+                {allParticipants.some((p) => !p.sesi) && (
+                  <option value="0">Tanpa Sesi</option>
+                )}
+              </select>
+            )}
             {loading && (
               <span style={{ fontSize: '0.82rem', color: 'var(--ink-muted)' }}>Memperbarui...</span>
             )}
@@ -738,7 +806,31 @@ export function MonitorTab({
                         style={p.locked ? { background: 'var(--danger-soft)' } : undefined}
                       >
                         <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{p.nis}</td>
-                        <td style={{ fontWeight: 600 }}>{p.nama}</td>
+                        <td>
+                          <div style={{ fontWeight: 600 }}>{p.nama}</div>
+                          {(p.sesi && p.sesi > 0) || p.kelas ? (
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                marginTop: 2,
+                                fontSize: '0.75rem',
+                                color: 'var(--ink-muted)',
+                              }}
+                            >
+                              {p.sesi && p.sesi > 0 ? (
+                                <span
+                                  className="badge badge-accent"
+                                  style={{ padding: '1px 7px', fontSize: '0.7rem' }}
+                                >
+                                  Sesi {p.sesi}
+                                </span>
+                              ) : null}
+                              {p.kelas ? <span>{p.kelas}</span> : null}
+                            </div>
+                          ) : null}
+                        </td>
                         <td>
                           <span className={st.badge}>{st.label}</span>
                         </td>

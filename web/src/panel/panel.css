@@ -420,6 +420,32 @@
   color: var(--accent);
 }
 
+.ticket-shift-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+}
+
+.ticket-shift-badge {
+  font-size: 0.78rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+}
+
+.ticket-shift-time {
+  font-size: 0.82rem;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  color: var(--ink);
+}
+
 @media (min-width: 720px) {
   .form-grid-2 {
     grid-template-columns: 1fr 1fr;

@@ -3,6 +3,15 @@ export interface UserSummary {
   nis: string;
   nama: string;
   role: 'murid' | 'guru' | 'proktor' | 'admin' | string;
+  kelas?: string;
+  sesi?: number;
+}
+
+export interface ExamShift {
+  sesi: number;
+  label?: string;
+  mulai: number;
+  selesai: number;
 }
 
 export interface ExamInfo {
